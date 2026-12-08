@@ -39,6 +39,7 @@ pub fn wav_seconds(bytes: &[u8]) -> Option<f64> {
 
 async fn ffmpeg(args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
     let output = tokio::process::Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         .args(args)
         .output()
@@ -82,6 +83,69 @@ pub async fn to_wav(source: &Path, target: &Path) -> std::io::Result<()> {
         target.as_os_str(),
     ])
     .await
+}
+
+/// Minimal valid 16-bit mono 8 kHz silent WAV placeholder for blanking shared uploads.
+pub fn silent_wav() -> Vec<u8> {
+    let rate = 8000u32;
+    let data_bytes = 2u32;
+    let mut out = Vec::with_capacity(46);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Returns `bytes` unchanged if already a valid WAV, or decodes non-WAV audio (such as
+/// `ComfyUI` `PreviewAudio` FLAC) into a 16-bit PCM WAV via `ffmpeg`, stripping container metadata.
+pub async fn ensure_pcm16_wav(bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if wav_seconds(&bytes).is_some() {
+        return Ok(bytes);
+    }
+    let work = std::env::temp_dir().join(format!(
+        "voice-desk-audio-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    tokio::fs::create_dir_all(&work).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        tokio::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    let guard = TempDirGuard(work);
+    let input = guard.0.join("input");
+    let output = guard.0.join("output.wav");
+    tokio::fs::write(&input, &bytes).await?;
+    ffmpeg(&[
+        "-i".as_ref(),
+        input.as_os_str(),
+        "-vn".as_ref(),
+        "-map_metadata".as_ref(),
+        "-1".as_ref(),
+        "-c:a".as_ref(),
+        "pcm_s16le".as_ref(),
+        output.as_os_str(),
+    ])
+    .await?;
+    tokio::fs::read(&output).await
 }
 
 /// Joins WAVs end to end into one 24-bit PCM WAV.
@@ -155,5 +219,41 @@ mod tests {
         assert_eq!(wav_seconds(b"RIFF\0\0\0\0WAVE"), None);
         assert_eq!(wav_seconds(b"not audio"), None);
         assert_eq!(wav_seconds(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn silent_wav_is_valid_and_ensure_pcm16_wav_decodes_flac() {
+        let blank = silent_wav();
+        assert!(
+            wav_seconds(&blank).is_some_and(|s| s > 0.0 && s < 0.01),
+            "silent_wav has valid RIFF/WAVE header and tiny non-zero duration"
+        );
+
+        let src_wav = wav(24_000, 1, 16, 12_000);
+        let passthrough = ensure_pcm16_wav(src_wav.clone()).await.unwrap();
+        assert_eq!(passthrough, src_wav, "WAV bytes pass through unchanged");
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav_path = dir.path().join("in.wav");
+        let flac_path = dir.path().join("in.flac");
+        tokio::fs::write(&wav_path, &src_wav).await.unwrap();
+        ffmpeg(&[
+            "-i".as_ref(),
+            wav_path.as_os_str(),
+            "-c:a".as_ref(),
+            "flac".as_ref(),
+            flac_path.as_os_str(),
+        ])
+        .await
+        .unwrap();
+        let flac_bytes = tokio::fs::read(&flac_path).await.unwrap();
+        assert!(flac_bytes.starts_with(b"fLaC"), "encoded real FLAC input");
+
+        let decoded_wav = ensure_pcm16_wav(flac_bytes).await.unwrap();
+        let secs = wav_seconds(&decoded_wav).expect("decoded FLAC is valid seekable WAV");
+        assert!(
+            (secs - 0.5).abs() < 0.02,
+            "decoded WAV preserves 0.5s duration, got {secs}"
+        );
     }
 }

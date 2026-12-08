@@ -2,10 +2,11 @@
 //!
 //! Talks to standard `ComfyUI` API endpoints:
 //! - `GET /object_info/IrodoriTTSGenerate` and `GET /system_stats` for capability probing
-//! - `POST /upload/image` (`subfolder=irodori_references`) for reference audio upload
-//! - `POST /prompt` with a canonical UUID v4 `prompt_id`
+//! - `POST /upload/image` (`subfolder=irodori_references`) for reference audio upload (and blanking when `clean_comfyui` is enabled)
+//! - `POST /prompt` with a canonical UUID v4 `prompt_id` (`PreviewAudio` writes only to `temp/`)
 //! - `GET /ws?clientId=<uuid>` (best-effort) + `GET /history/{prompt_id}` polling for completion
-//! - `GET /view` for downloading generated WAV output
+//! - `POST /history` (`{"delete": [prompt_id]}`) when `clean_comfyui` is enabled
+//! - `GET /view` for downloading generated audio output
 //! - `POST /interrupt` (with `{"prompt_id": ...}`) on cancellation
 //! - `POST /free` (`{"unload_models": true, "free_memory": true}`) for VRAM release
 
@@ -19,14 +20,15 @@ use uuid::Uuid;
 use crate::generation::{Runtime, prefer_bf16};
 
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8187";
-pub const REFERENCE_SUBFOLDER: &str = "irodori_references";
+pub const REFERENCE_SUBFOLDER: &str = "irodori_references/voice-desk";
+const REFERENCE_NODE_PREFIX: &str = "voice-desk/";
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const POLL_INTERVAL_HTTP: Duration = Duration::from_millis(100);
 const POLL_INTERVAL_WS_FALLBACK: Duration = Duration::from_millis(250);
 const MAX_MISSING_QUEUE_POLLS: u32 = 8;
 
-/// Reference to a saved audio file returned by `ComfyUI` `IrodoriTTSSaveAudio` in `ui.audio`.
+/// Reference to an audio file returned by `ComfyUI` (`PreviewAudio` or `IrodoriTTSSaveAudio`) in `ui.audio`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComfyAudioRef {
     pub filename: String,
@@ -47,6 +49,7 @@ pub struct ExecutedWorkflow {
 pub struct Engine {
     url: String,
     client: reqwest::Client,
+    clean_comfyui: bool,
 }
 
 #[derive(Debug)]
@@ -63,22 +66,78 @@ pub enum EngineError {
     },
 }
 
-/// Sends `POST /interrupt` and `POST /queue` delete if dropped while a prompt is still in-flight.
+/// Blanks already-uploaded reference files if dropped before [`Engine::execute_workflow`]
+/// takes ownership of cleanup.
+pub struct ReferenceUploadGuard {
+    client: reqwest::Client,
+    url: String,
+    clean_comfyui: bool,
+    uploaded: Vec<String>,
+    armed: bool,
+}
+
+impl ReferenceUploadGuard {
+    pub fn push(&mut self, name: String) {
+        self.uploaded.push(name);
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.uploaded
+    }
+
+    pub fn disarm_into_names(mut self) -> Vec<String> {
+        self.armed = false;
+        std::mem::take(&mut self.uploaded)
+    }
+}
+
+impl Drop for ReferenceUploadGuard {
+    fn drop(&mut self) {
+        if !self.armed || !self.clean_comfyui || self.uploaded.is_empty() {
+            return;
+        }
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let uploaded = std::mem::take(&mut self.uploaded);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                cleanup_comfyui_traces(&client, &url, None, &uploaded).await;
+            });
+        }
+    }
+}
+
+/// Sends `POST /interrupt` and `POST /queue` delete if dropped while a prompt is still in-flight,
+/// and cleans up `ComfyUI` history and uploaded references when `clean_comfyui` is enabled.
 struct PromptInterruptGuard {
     client: reqwest::Client,
     url: String,
     prompt_id: String,
+    clean_comfyui: bool,
+    uploaded_references: Vec<String>,
     armed: bool,
 }
 
 impl PromptInterruptGuard {
-    fn new(client: reqwest::Client, url: String, prompt_id: String) -> Self {
+    fn new(
+        client: reqwest::Client,
+        url: String,
+        prompt_id: String,
+        clean_comfyui: bool,
+        uploaded_references: Vec<String>,
+    ) -> Self {
         Self {
             client,
             url,
             prompt_id,
+            clean_comfyui,
+            uploaded_references,
             armed: true,
         }
+    }
+
+    fn set_prompt_id(&mut self, prompt_id: String) {
+        self.prompt_id = prompt_id;
     }
 
     fn disarm(&mut self) {
@@ -94,20 +153,26 @@ impl Drop for PromptInterruptGuard {
         let client = self.client.clone();
         let url = self.url.clone();
         let prompt_id = self.prompt_id.clone();
+        let clean = self.clean_comfyui;
+        let uploaded = std::mem::take(&mut self.uploaded_references);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = client
                     .post(format!("{url}/queue"))
-                    .json(&json!({ "delete": [prompt_id] }))
+                    .json(&json!({ "delete": [&prompt_id] }))
                     .timeout(Duration::from_secs(5))
                     .send()
                     .await;
                 let _ = client
                     .post(format!("{url}/interrupt"))
-                    .json(&json!({ "prompt_id": prompt_id }))
+                    .json(&json!({ "prompt_id": &prompt_id }))
                     .timeout(Duration::from_secs(5))
                     .send()
                     .await;
+                if clean {
+                    wait_until_left_queue(&client, &url, &prompt_id).await;
+                    cleanup_comfyui_traces(&client, &url, Some(&prompt_id), &uploaded).await;
+                }
             });
         }
     }
@@ -115,22 +180,51 @@ impl Drop for PromptInterruptGuard {
 
 impl Engine {
     pub fn new(url: &str) -> Self {
+        Self::with_clean_comfyui(url, false)
+    }
+
+    pub fn with_clean_comfyui(url: &str, clean_comfyui: bool) -> Self {
         Self {
             url: url.trim_end_matches('/').to_owned(),
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .build()
                 .expect("HTTP client"),
+            clean_comfyui,
         }
     }
 
     /// The `ComfyUI` / `comfy-router` endpoint at `IRODORI_ENGINE_URL`, or local `comfy-router`.
     pub fn from_env() -> Self {
-        Self::new(&std::env::var("IRODORI_ENGINE_URL").unwrap_or_else(|_| DEFAULT_URL.into()))
+        let url = std::env::var("IRODORI_ENGINE_URL").unwrap_or_else(|_| DEFAULT_URL.into());
+        let clean = std::env::var("VOICE_DESK_CLEAN_COMFYUI")
+            .ok()
+            .and_then(|v| {
+                crate::config::parse_bool_env(&v, "VOICE_DESK_CLEAN_COMFYUI")
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or(false);
+        Self::with_clean_comfyui(&url, clean)
     }
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn clean_comfyui(&self) -> bool {
+        self.clean_comfyui
+    }
+
+    /// Creates a drop guard that blanks uploaded references if the caller is canceled early.
+    pub fn reference_upload_guard(&self) -> ReferenceUploadGuard {
+        ReferenceUploadGuard {
+            client: self.client.clone(),
+            url: self.url.clone(),
+            clean_comfyui: self.clean_comfyui,
+            uploaded: Vec::new(),
+            armed: true,
+        }
     }
 
     /// Probes `/object_info/IrodoriTTSGenerate` and `/system_stats` to derive runtime capabilities.
@@ -179,67 +273,50 @@ impl Engine {
         Ok(runtime)
     }
 
-    /// Uploads a reference audio file into `ComfyUI`'s `input/irodori_references` directory
-    /// and returns the stored filename.
+    /// Uploads a reference audio file into `ComfyUI`'s `input/irodori_references/voice-desk`
+    /// directory and returns the `voice-desk/<name>` relative path expected by
+    /// `IrodoriTTSLoadReferenceAudios`.
     pub async fn upload_reference(
         &self,
         bytes: Vec<u8>,
         extension: &str,
     ) -> Result<String, EngineError> {
-        let filename = reference_upload_name(&bytes, extension);
-        let url = format!("{}/upload/image", self.url);
-        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.clone());
-        let form = reqwest::multipart::Form::new()
-            .text("type", "input")
-            .text("subfolder", REFERENCE_SUBFOLDER)
-            .text("overwrite", "true")
-            .part("image", part);
-        let resp = self
-            .client
-            .post(&url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|error| classify_transport_error(&url, &error))?;
-        let status = resp.status();
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|error| EngineError::Died(format!("{url}: {error}")))?;
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Err(EngineError::Unavailable(format!("{url}: HTTP {status}")));
-        }
-        if !status.is_success() {
-            return Err(EngineError::Failed {
-                error_type: "UploadError".to_owned(),
-                error: format!(
-                    "参照音声のアップロードに失敗しました (HTTP {status}): {}",
-                    String::from_utf8_lossy(&body)
-                ),
-                trace: String::from_utf8_lossy(&body).into_owned(),
-            });
-        }
-        let parsed: Value = serde_json::from_slice(&body)
-            .map_err(|error| EngineError::Died(format!("{url}: unreadable JSON: {error}")))?;
-        let name = parsed["name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&filename);
-        Ok(name.to_owned())
+        let filename = if self.clean_comfyui {
+            random_reference_upload_name(extension)
+        } else {
+            reference_upload_name(&bytes, extension)
+        };
+        let stored = upload_reference_named(&self.client, &self.url, &filename, bytes).await?;
+        Ok(format!("{REFERENCE_NODE_PREFIX}{stored}"))
+    }
+
+    /// Overwrites uploaded reference files in `ComfyUI` with a minimal silent WAV placeholder.
+    pub async fn blank_uploaded_references(&self, filenames: &[String]) {
+        cleanup_comfyui_traces(&self.client, &self.url, None, filenames).await;
     }
 
     /// Submits a workflow graph to `/prompt`, waits for completion via WebSocket / `/history/{id}`,
-    /// and downloads each WAV file via `/view`.
+    /// downloads each audio file via `/view` (converting FLAC to WAV if needed), and cleans up
+    /// `ComfyUI` traces when `clean_comfyui` is enabled.
     pub async fn execute_workflow(
         &self,
         workflow: &Value,
         save_node_ids: &[String],
+        uploaded_references: &[String],
     ) -> Result<ExecutedWorkflow, EngineError> {
         let client_id = Uuid::new_v4().to_string();
         let requested_prompt_id = Uuid::new_v4().to_string();
 
-        // Connect WebSocket before posting /prompt when supported (direct ComfyUI or WS mock).
-        // comfy-router does not expose /ws, so a handshake refusal falls back immediately to HTTP polling.
+        // Arm before WS connect and /prompt submission so mid-flight cancellation while
+        // comfy-router waits on a GPU lease still stops the queued prompt and blanks uploads.
+        let mut interrupt_guard = PromptInterruptGuard::new(
+            self.client.clone(),
+            self.url.clone(),
+            requested_prompt_id.clone(),
+            self.clean_comfyui,
+            uploaded_references.to_vec(),
+        );
+
         let mut ws_stream = if let Some(ws) = ws_url(&self.url, &client_id) {
             tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&ws))
                 .await
@@ -250,6 +327,64 @@ impl Engine {
             None
         };
 
+        let prompt_id = match self
+            .submit_prompt(workflow, &client_id, &requested_prompt_id)
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                interrupt_guard.disarm();
+                if self.clean_comfyui {
+                    let maybe_pid = matches!(error, EngineError::Died(_))
+                        .then_some(requested_prompt_id.as_str());
+                    if maybe_pid.is_some() {
+                        wait_until_left_queue(&self.client, &self.url, &requested_prompt_id).await;
+                    }
+                    cleanup_comfyui_traces(&self.client, &self.url, maybe_pid, uploaded_references)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        interrupt_guard.set_prompt_id(prompt_id.clone());
+
+        let outcome = async {
+            let outputs = self
+                .wait_for_outputs(&prompt_id, save_node_ids, &mut ws_stream)
+                .await?;
+            let mut wavs = Vec::with_capacity(outputs.len());
+            for audio_ref in &outputs {
+                let wav = self.fetch_audio(audio_ref).await?;
+                wavs.push(wav);
+            }
+            Ok(ExecutedWorkflow {
+                prompt_id: prompt_id.clone(),
+                wavs,
+                outputs,
+            })
+        }
+        .await;
+        interrupt_guard.disarm();
+
+        if self.clean_comfyui {
+            cleanup_comfyui_traces(
+                &self.client,
+                &self.url,
+                Some(&prompt_id),
+                uploaded_references,
+            )
+            .await;
+        }
+
+        outcome
+    }
+
+    async fn submit_prompt(
+        &self,
+        workflow: &Value,
+        client_id: &str,
+        requested_prompt_id: &str,
+    ) -> Result<String, EngineError> {
         let prompt_url = format!("{}/prompt", self.url);
         let resp = self
             .client
@@ -283,31 +418,11 @@ impl Engine {
                 trace,
             });
         }
-        let prompt_id = parsed["prompt_id"]
+        Ok(parsed["prompt_id"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or(&requested_prompt_id)
-            .to_owned();
-
-        let mut interrupt_guard =
-            PromptInterruptGuard::new(self.client.clone(), self.url.clone(), prompt_id.clone());
-
-        let outputs = self
-            .wait_for_outputs(&prompt_id, save_node_ids, &mut ws_stream)
-            .await?;
-        interrupt_guard.disarm();
-
-        let mut wavs = Vec::with_capacity(outputs.len());
-        for audio_ref in &outputs {
-            let wav = self.fetch_audio(audio_ref).await?;
-            wavs.push(wav);
-        }
-
-        Ok(ExecutedWorkflow {
-            prompt_id,
-            wavs,
-            outputs,
-        })
+            .unwrap_or(requested_prompt_id)
+            .to_owned())
     }
 
     async fn wait_for_outputs(
@@ -340,6 +455,9 @@ impl Engine {
                             error,
                             trace,
                         } => {
+                            if self.clean_comfyui {
+                                wait_until_left_queue(&self.client, &self.url, prompt_id).await;
+                            }
                             return Err(EngineError::Failed {
                                 error_type,
                                 error,
@@ -347,6 +465,9 @@ impl Engine {
                             });
                         }
                         WsEvent::Interrupted => {
+                            if self.clean_comfyui {
+                                wait_until_left_queue(&self.client, &self.url, prompt_id).await;
+                            }
                             return Err(EngineError::Died("生成が中断されました。".to_owned()));
                         }
                         WsEvent::Ignore => {}
@@ -447,7 +568,9 @@ impl Engine {
         if !status.is_success() {
             return Err(EngineError::Died(format!("{url}: HTTP {status}")));
         }
-        Ok(bytes.to_vec())
+        crate::audio::ensure_pcm16_wav(bytes.to_vec())
+            .await
+            .map_err(|error| EngineError::Died(format!("{url}: audio decode failed: {error}")))
     }
 
     /// Sends `POST /interrupt` to stop an in-flight `ComfyUI` prompt.
@@ -496,6 +619,123 @@ impl Engine {
     }
 }
 
+async fn upload_reference_named(
+    client: &reqwest::Client,
+    base_url: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Result<String, EngineError> {
+    let url = format!("{base_url}/upload/image");
+    let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned());
+    let form = reqwest::multipart::Form::new()
+        .text("type", "input")
+        .text("subfolder", REFERENCE_SUBFOLDER)
+        .text("overwrite", "true")
+        .part("image", part);
+    let resp = client
+        .post(&url)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|error| classify_transport_error(&url, &error))?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|error| EngineError::Died(format!("{url}: {error}")))?;
+    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        return Err(EngineError::Unavailable(format!("{url}: HTTP {status}")));
+    }
+    if !status.is_success() {
+        return Err(EngineError::Failed {
+            error_type: "UploadError".to_owned(),
+            error: format!(
+                "参照音声のアップロードに失敗しました (HTTP {status}): {}",
+                String::from_utf8_lossy(&body)
+            ),
+            trace: String::from_utf8_lossy(&body).into_owned(),
+        });
+    }
+    let parsed: Value = serde_json::from_slice(&body)
+        .map_err(|error| EngineError::Died(format!("{url}: unreadable JSON: {error}")))?;
+    let name = parsed["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(filename);
+    Ok(name.to_owned())
+}
+
+async fn wait_until_left_queue(client: &reqwest::Client, base_url: &str, prompt_id: &str) {
+    let url = format!("{base_url}/queue");
+    // Poll up to 60s total (first 20 polls at 50ms, then 236 polls at 250ms) so cold-start
+    // model loading + finally unload in ComfyUI finishes q.task_done() before history deletion.
+    for attempt in 0..256u32 {
+        let Ok(resp) = client
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(parsed) = resp.json::<Value>().await else {
+            break;
+        };
+        if !queue_contains_prompt(&parsed, prompt_id) {
+            break;
+        }
+        let delay = if attempt < 20 {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn cleanup_comfyui_traces(
+    client: &reqwest::Client,
+    base_url: &str,
+    prompt_id: Option<&str>,
+    uploaded_references: &[String],
+) {
+    if let Some(id) = prompt_id {
+        let url = format!("{base_url}/history");
+        match client
+            .post(&url)
+            .json(&json!({ "delete": [id] }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) if !resp.status().is_success() => {
+                tracing::warn!(
+                    status = %resp.status(),
+                    prompt_id = id,
+                    "ComfyUI rejected prompt history deletion"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, prompt_id = id, "failed to delete ComfyUI prompt history");
+            }
+        }
+    }
+    for ref_name in uploaded_references {
+        let filename = ref_name
+            .strip_prefix(REFERENCE_NODE_PREFIX)
+            .unwrap_or(ref_name);
+        if let Err(error) =
+            upload_reference_named(client, base_url, filename, crate::audio::silent_wav()).await
+        {
+            tracing::warn!(?error, filename, "failed to blank ComfyUI reference upload");
+        }
+    }
+}
+
 fn classify_transport_error(url: &str, error: &reqwest::Error) -> EngineError {
     if error.is_connect() {
         EngineError::Unavailable(format!("{url}: {error}"))
@@ -525,6 +765,11 @@ pub fn reference_upload_name(bytes: &[u8], extension: &str) -> String {
     let ext = sanitize_extension(extension);
     let digest = fnv1a_128_hex(bytes);
     format!("vd-ref-{digest}.{ext}")
+}
+
+fn random_reference_upload_name(extension: &str) -> String {
+    let ext = sanitize_extension(extension);
+    format!("vd-ref-{}.{ext}", Uuid::new_v4().simple())
 }
 
 fn sanitize_extension(raw: &str) -> String {

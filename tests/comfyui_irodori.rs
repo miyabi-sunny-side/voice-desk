@@ -26,12 +26,16 @@ struct Harness {
 
 impl Harness {
     async fn start(config: MockComfyConfig) -> Self {
+        Self::start_with_cleanup(config, false).await
+    }
+
+    async fn start_with_cleanup(config: MockComfyConfig, clean_comfyui: bool) -> Self {
         let comfy = MockComfyUi::start_with_config(config).await;
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::open(Config {
             data_dir: dir.path().join("data"),
             legacy_dictionary: dir.path().join("reading_dictionary.json"),
-            engine: Engine::new(comfy.url()),
+            engine: Engine::with_clean_comfyui(comfy.url(), clean_comfyui),
             irodori_enabled: true,
             mio_tts_url: None,
         })
@@ -121,11 +125,11 @@ async fn uploads_multiple_references_in_order_and_generates_multi_candidates_via
     let gens = body["generations"].as_array().unwrap();
     assert_eq!(gens.len(), 3, "3 candidates returned");
 
-    // Verify uploaded references went to irodori_references in exact order.
+    // Verify uploaded references went to irodori_references/voice-desk in exact order.
     let uploads = h.comfy.state().uploads();
     assert_eq!(uploads.len(), 2, "2 references uploaded to ComfyUI");
     assert_eq!(
-        uploads[0].subfolder, "irodori_references",
+        uploads[0].subfolder, "irodori_references/voice-desk",
         "first subfolder"
     );
     assert_eq!(uploads[0].bytes, b"FIRST-REF-BYTES", "first bytes match");
@@ -137,7 +141,7 @@ async fn uploads_multiple_references_in_order_and_generates_multi_candidates_via
         uploads[0].name
     );
     assert_eq!(
-        uploads[1].subfolder, "irodori_references",
+        uploads[1].subfolder, "irodori_references/voice-desk",
         "second subfolder"
     );
     assert_eq!(uploads[1].bytes, b"SECOND-REF-BYTES", "second bytes match");
@@ -157,7 +161,10 @@ async fn uploads_multiple_references_in_order_and_generates_multi_candidates_via
     assert!(uuid::Uuid::parse_str(prompt_id).is_ok(), "{prompt_id}");
     assert_eq!(
         graph["ref_load"]["inputs"]["files"],
-        json!({"__value__": [uploads[0].name, uploads[1].name]}),
+        json!({"__value__": [
+            format!("voice-desk/{}", uploads[0].name),
+            format!("voice-desk/{}", uploads[1].name)
+        ]}),
         "reference files wrapped in __value__ preserve order"
     );
     assert_eq!(
@@ -178,6 +185,14 @@ async fn uploads_multiple_references_in_order_and_generates_multi_candidates_via
     assert_eq!(
         graph["gen_0"]["inputs"]["duration_scale"], 1.15,
         "duration_scale forwarded"
+    );
+    assert_eq!(
+        graph["save_0"]["class_type"], "PreviewAudio",
+        "uses PreviewAudio so ComfyUI output/ is never written"
+    );
+    assert!(
+        h.comfy.state().has_history(prompt_id),
+        "default clean_comfyui=false preserves ComfyUI history"
     );
 }
 
@@ -339,4 +354,161 @@ async fn unload_calls_comfyui_free_and_error_recovery_succeeds() {
     let unloaded = h.call("POST", "/api/unload", None).await;
     assert_eq!(unloaded.status(), StatusCode::OK, "unload succeeds");
     assert_eq!(h.comfy.state().free_count(), 1, "ComfyUI /free called once");
+}
+
+#[tokio::test]
+async fn clean_comfyui_deletes_history_and_blanks_references_on_success_error_and_cancel() {
+    let h = Harness::start_with_cleanup(
+        MockComfyConfig {
+            enable_ws: true,
+            has_cuda: true,
+            delay: Duration::ZERO,
+        },
+        true,
+    )
+    .await;
+    let ref_id = h.upload_ref("secret.wav", b"SECRET-R18-VOICE-BYTES").await;
+    assert_clean_comfyui_success_and_error(&h, ref_id).await;
+    assert_clean_comfyui_cancellation(&h, ref_id).await;
+}
+
+async fn assert_clean_comfyui_success_and_error(h: &Harness, ref_id: i64) {
+    let blank_wav = voice_desk::audio::silent_wav();
+    let ok_resp = h
+        .call(
+            "POST",
+            "/api/generate",
+            Some(json!({
+                "mode": "clone",
+                "text": "クリーンアップ成功テスト",
+                "reference_ids": [ref_id]
+            })),
+        )
+        .await;
+    assert_eq!(ok_resp.status(), StatusCode::OK, "clean generation ok");
+    let deterministic = voice_desk::engine::reference_upload_name(b"SECRET-R18-VOICE-BYTES", "wav");
+    let first_upload_name = h.comfy.state().uploads()[0].name.clone();
+    assert_ne!(
+        first_upload_name, deterministic,
+        "clean_comfyui uses random non-content-hash upload name"
+    );
+    let first_pid = h.comfy.state().prompts()[0].0.clone();
+    assert!(
+        !h.comfy.state().has_history(&first_pid),
+        "history entry deleted after successful generation"
+    );
+    assert_eq!(
+        h.comfy
+            .state()
+            .input_file("irodori_references/voice-desk", &first_upload_name)
+            .as_deref(),
+        Some(blank_wav.as_slice()),
+        "uploaded reference overwritten with silent WAV on success"
+    );
+
+    let err_resp = h
+        .call(
+            "POST",
+            "/api/generate",
+            Some(json!({
+                "mode": "clone",
+                "text": "失敗",
+                "reference_ids": [ref_id]
+            })),
+        )
+        .await;
+    assert_eq!(
+        err_resp.status(),
+        StatusCode::BAD_GATEWAY,
+        "execution error returns 502"
+    );
+    let err_pid = h.comfy.state().prompts()[1].0.clone();
+    let err_upload_name =
+        h.comfy.state().prompts()[1].1["ref_load"]["inputs"]["files"]["__value__"][0]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("voice-desk/")
+            .to_owned();
+    assert!(
+        !h.comfy.state().has_history(&err_pid),
+        "history entry deleted after execution error"
+    );
+    assert_eq!(
+        h.comfy
+            .state()
+            .input_file("irodori_references/voice-desk", &err_upload_name)
+            .as_deref(),
+        Some(blank_wav.as_slice()),
+        "uploaded reference overwritten with silent WAV on error"
+    );
+}
+
+async fn assert_clean_comfyui_cancellation(h: &Harness, ref_id: i64) {
+    let blank_wav = voice_desk::audio::silent_wav();
+    h.state.start_queue_worker();
+    let created = h
+        .call(
+            "POST",
+            "/api/jobs",
+            Some(json!({
+                "mode": "clone",
+                "text": "ゆっくり",
+                "reference_ids": [ref_id]
+            })),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED, "job accepted");
+    let take_id = json_body(created).await["takes"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (cancel_pid, cancel_upload_name) = loop {
+        let prompts = h.comfy.state().prompts();
+        if prompts.len() >= 3 {
+            let (pid, graph) = &prompts[2];
+            let uname = graph["ref_load"]["inputs"]["files"]["__value__"][0]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("voice-desk/")
+                .to_owned();
+            break (pid.clone(), uname);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancel target prompt never reached ComfyUI"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let canceled = h
+        .call("POST", &format!("/api/takes/{take_id}/cancel"), None)
+        .await;
+    assert_eq!(canceled.status(), StatusCode::OK, "cancel accepted");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let wiped_history = h
+            .comfy
+            .state()
+            .deleted_history()
+            .iter()
+            .any(|id| id == &cancel_pid)
+            && !h.comfy.state().has_history(&cancel_pid);
+        let wiped_input = h
+            .comfy
+            .state()
+            .input_file("irodori_references/voice-desk", &cancel_upload_name)
+            .as_deref()
+            == Some(blank_wav.as_slice());
+        if wiped_history && wiped_input {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "canceled prompt traces were not wiped: history_wiped={wiped_history} input_wiped={wiped_input}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

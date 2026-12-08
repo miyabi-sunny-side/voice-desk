@@ -15,6 +15,7 @@ pub mod db_scripts;
 pub mod dictionary;
 pub mod engine;
 pub mod generation;
+pub mod mio_presets;
 pub mod queue;
 pub mod queue_api;
 pub mod script;
@@ -95,7 +96,7 @@ impl Config {
         Self {
             data_dir: state_dir.to_path_buf(),
             legacy_dictionary,
-            engine: Engine::new(&settings.irodori.url),
+            engine: Engine::with_clean_comfyui(&settings.irodori.url, settings.clean_comfyui),
             irodori_enabled: settings.irodori.enabled,
             mio_tts_url: settings
                 .mio_tts
@@ -145,7 +146,7 @@ impl ScriptJob {
 
 impl AppState {
     pub fn open(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
-        for dir in ["audio", "references", "voices", "tmp"] {
+        for dir in ["audio", "references", "voices", "tmp", "mio-presets"] {
             std::fs::create_dir_all(config.data_dir.join(dir))?;
         }
         let db_path = config.data_dir.join("voice-desk.sqlite3");
@@ -172,6 +173,7 @@ impl AppState {
         let backends = BackendRegistry::new(
             config.irodori_enabled.then(|| Arc::clone(&engine)),
             config.mio_tts_url.as_deref(),
+            config.data_dir.join("mio-presets"),
         );
         Ok(Self(Arc::new(Inner {
             db: Mutex::new(db),
@@ -778,6 +780,8 @@ async fn synthesize(
 fn backend_error(error: BackendError) -> AppError {
     match error {
         BackendError::BadRequest(msg) => AppError::bad(msg),
+        BackendError::Forbidden(msg) => AppError::new(StatusCode::FORBIDDEN, msg),
+        BackendError::NotFound(msg) => AppError::new(StatusCode::NOT_FOUND, msg),
         BackendError::Unavailable(detail) => {
             tracing::error!(detail, "tts backend unavailable");
             AppError::new(

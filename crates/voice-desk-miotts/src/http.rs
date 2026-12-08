@@ -43,6 +43,10 @@ pub fn app(supervisor: MioSupervisor) -> Router {
         )
         .route("/v1/presets/{preset_id}", delete(handle_delete_preset))
         .route(
+            "/v1/embeddings",
+            post(handle_encode_embedding).layer(DefaultBodyLimit::max(max_body)),
+        )
+        .route(
             "/v1/tts",
             post(handle_tts_json).layer(DefaultBodyLimit::max(max_body * 2)),
         )
@@ -127,6 +131,37 @@ async fn handle_delete_preset(
         "builtin": listing.builtin,
         "custom": listing.custom,
     })))
+}
+
+async fn handle_encode_embedding(
+    State(sup): State<MioSupervisor>,
+    mut multipart: Multipart,
+) -> Result<Response, RuntimeError> {
+    let mut filename: Option<String> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| RuntimeError::bad_request(format!("multipart 読み取りエラー: {e}")))?
+    {
+        if field.name() == Some("file") {
+            filename = field.file_name().map(str::to_owned);
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| RuntimeError::bad_request(format!("音声データ読み取りエラー: {e}")))?;
+            file_bytes = Some(data.to_vec());
+        }
+    }
+
+    let bytes = file_bytes.ok_or_else(|| RuntimeError::bad_request("音声ファイルが必要です。"))?;
+    let st_bytes = sup.encode_embedding(filename.as_deref(), &bytes).await?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        st_bytes,
+    )
+        .into_response())
 }
 
 fn tts_output_response(out: TtsOutput) -> Response {

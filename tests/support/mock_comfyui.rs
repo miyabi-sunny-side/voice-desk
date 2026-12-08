@@ -57,8 +57,10 @@ pub struct UploadedFile {
 pub struct MockComfyState {
     pub config: MockComfyConfig,
     pub uploads: Mutex<Vec<UploadedFile>>,
+    pub input_files: Mutex<HashMap<(String, String), Vec<u8>>>,
     pub prompts: Mutex<Vec<(String, Value)>>,
     pub interrupts: Mutex<Vec<Option<String>>>,
+    pub deleted_history: Mutex<Vec<String>>,
     pub free_count: AtomicUsize,
     running: Mutex<HashSet<String>>,
     interrupted_ids: Mutex<HashSet<String>>,
@@ -70,6 +72,28 @@ pub struct MockComfyState {
 impl MockComfyState {
     pub fn uploads(&self) -> Vec<UploadedFile> {
         self.uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn input_file(&self, subfolder: &str, name: &str) -> Option<Vec<u8>> {
+        self.input_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(subfolder.to_owned(), name.to_owned()))
+            .cloned()
+    }
+
+    pub fn has_history(&self, prompt_id: &str) -> bool {
+        self.history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(prompt_id)
+    }
+
+    pub fn deleted_history(&self) -> Vec<String> {
+        self.deleted_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -111,8 +135,10 @@ impl MockComfyUi {
         let state = Arc::new(MockComfyState {
             config,
             uploads: Mutex::new(Vec::new()),
+            input_files: Mutex::new(HashMap::new()),
             prompts: Mutex::new(Vec::new()),
             interrupts: Mutex::new(Vec::new()),
+            deleted_history: Mutex::new(Vec::new()),
             free_count: AtomicUsize::new(0),
             running: Mutex::new(HashSet::new()),
             interrupted_ids: Mutex::new(HashSet::new()),
@@ -127,6 +153,10 @@ impl MockComfyUi {
             .route("/upload/image", post(handle_upload_image))
             .route("/prompt", post(handle_prompt))
             .route("/queue", get(handle_queue_get).post(handle_queue_post))
+            .route(
+                "/history",
+                get(handle_history_all).post(handle_history_post),
+            )
             .route("/history/{id}", get(handle_history_by_id))
             .route("/view", get(handle_view))
             .route("/interrupt", post(handle_interrupt))
@@ -296,6 +326,11 @@ async fn handle_upload_image(
             .into_response();
     }
     state
+        .input_files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((subfolder.clone(), name.clone()), bytes.clone());
+    state
         .uploads
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -452,6 +487,20 @@ fn is_interrupted(state: &MockComfyState, prompt_id: &str) -> bool {
 }
 
 fn finish_error(state: &MockComfyState, prompt_id: &str) {
+    // Match real ComfyUI execution.py: WebSocket execution_error fires before q.task_done()
+    // removes the prompt from queue_running and inserts it into history.
+    let _ = state.ws_tx.send(
+        json!({
+            "type": "execution_error",
+            "data": {
+                "prompt_id": prompt_id,
+                "exception_type": "ValueError",
+                "exception_message": "seed must be an integer",
+                "traceback": ["Traceback: seed"]
+            }
+        })
+        .to_string(),
+    );
     let entry = json!({
         "status": {
             "status_str": "error",
@@ -477,18 +526,6 @@ fn finish_error(state: &MockComfyState, prompt_id: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(prompt_id);
-    let _ = state.ws_tx.send(
-        json!({
-            "type": "execution_error",
-            "data": {
-                "prompt_id": prompt_id,
-                "exception_type": "ValueError",
-                "exception_message": "seed must be an integer",
-                "traceback": ["Traceback: seed"]
-            }
-        })
-        .to_string(),
-    );
 }
 
 fn finish_success(state: &MockComfyState, prompt_id: &str, workflow: &Value) {
@@ -496,7 +533,24 @@ fn finish_success(state: &MockComfyState, prompt_id: &str, workflow: &Value) {
     let mut outputs = Map::new();
     if let Some(nodes) = workflow.as_object() {
         for (node_id, node) in nodes {
-            if node["class_type"] == "IrodoriTTSSaveAudio" {
+            if node["class_type"] == "PreviewAudio" {
+                let filename = format!("ComfyUI_temp_{prompt_id}_{node_id}.flac");
+                state
+                    .audio_files
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(filename.clone(), wav.clone());
+                outputs.insert(
+                    node_id.clone(),
+                    json!({
+                        "audio": [{
+                            "filename": filename,
+                            "subfolder": "",
+                            "type": "temp"
+                        }]
+                    }),
+                );
+            } else if node["class_type"] == "IrodoriTTSSaveAudio" {
                 let prefix = node["inputs"]["filename_prefix"]
                     .as_str()
                     .unwrap_or("irodori");
@@ -553,6 +607,13 @@ fn finish_success(state: &MockComfyState, prompt_id: &str, workflow: &Value) {
 }
 
 fn finish_interrupted(state: &MockComfyState, prompt_id: &str) {
+    let _ = state.ws_tx.send(
+        json!({
+            "type": "execution_interrupted",
+            "data": { "prompt_id": prompt_id }
+        })
+        .to_string(),
+    );
     let entry = json!({
         "status": {
             "status_str": "interrupted",
@@ -573,13 +634,6 @@ fn finish_interrupted(state: &MockComfyState, prompt_id: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(prompt_id);
-    let _ = state.ws_tx.send(
-        json!({
-            "type": "execution_interrupted",
-            "data": { "prompt_id": prompt_id }
-        })
-        .to_string(),
-    );
 }
 
 async fn handle_queue_get(State(state): State<Arc<MockComfyState>>) -> Json<Value> {
@@ -596,7 +650,54 @@ async fn handle_queue_get(State(state): State<Arc<MockComfyState>>) -> Json<Valu
     }))
 }
 
-async fn handle_queue_post() -> StatusCode {
+async fn handle_queue_post(
+    State(state): State<Arc<MockComfyState>>,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(&body)
+        && let Some(ids) = parsed.get("delete").and_then(Value::as_array)
+    {
+        let mut interrupted = state
+            .interrupted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in ids.iter().filter_map(Value::as_str) {
+            interrupted.insert(id.to_owned());
+        }
+    }
+    StatusCode::OK
+}
+
+async fn handle_history_all(State(state): State<Arc<MockComfyState>>) -> Json<Value> {
+    let map = state
+        .history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Json(serde_json::to_value(map).unwrap_or_else(|_| json!({})))
+}
+
+async fn handle_history_post(
+    State(state): State<Arc<MockComfyState>>,
+    Json(payload): Json<Value>,
+) -> StatusCode {
+    let mut history = state
+        .history
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if payload.get("clear").and_then(Value::as_bool) == Some(true) {
+        history.clear();
+    }
+    if let Some(ids) = payload.get("delete").and_then(Value::as_array) {
+        let mut deleted = state
+            .deleted_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in ids.iter().filter_map(Value::as_str) {
+            history.remove(id);
+            deleted.push(id.to_owned());
+        }
+    }
     StatusCode::OK
 }
 

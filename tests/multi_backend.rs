@@ -33,30 +33,27 @@ fn free_port() -> u16 {
         .port()
 }
 
-async fn start_desk(irodori_url: &str, mio_url: &str) -> (ChildGuard, tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let cfg = dir.path().join("config.yaml");
-    let state = dir.path().join("state");
-    std::fs::write(
-        &cfg,
-        format!(
-            "port: {port}\nengines:\n  irodori:\n    url: {irodori_url}\n  mio-tts:\n    url: {mio_url}\n"
-        ),
-    )
-    .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_voice-desk"))
-        .args([
-            "--config",
-            cfg.to_str().unwrap(),
-            "--state",
-            state.to_str().unwrap(),
-        ])
-        .env("LOG_LEVEL", "off")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+async fn start_desk_with_env(
+    cfg: &std::path::Path,
+    state: &std::path::Path,
+    port: u16,
+    extra_env: &[(&str, &str)],
+) -> (ChildGuard, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_voice-desk"));
+    cmd.args([
+        "--config",
+        cfg.to_str().unwrap(),
+        "--state",
+        state.to_str().unwrap(),
+    ])
+    .env("PORT", port.to_string())
+    .env("LOG_LEVEL", "off")
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().unwrap();
     let guard = ChildGuard(child);
     let base = format!("http://127.0.0.1:{port}");
     let http = reqwest::Client::new();
@@ -70,6 +67,22 @@ async fn start_desk(irodori_url: &str, mio_url: &str) -> (ChildGuard, tempfile::
         assert!(Instant::now() < deadline, "voice-desk did not start");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    (guard, base)
+}
+
+async fn start_desk(irodori_url: &str, mio_url: &str) -> (ChildGuard, tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let cfg = dir.path().join("config.yaml");
+    let state = dir.path().join("state");
+    std::fs::write(
+        &cfg,
+        format!(
+            "port: {port}\nengines:\n  irodori:\n    url: {irodori_url}\n  mio-tts:\n    url: {mio_url}\n"
+        ),
+    )
+    .unwrap();
+    let (guard, base) = start_desk_with_env(&cfg, &state, port, &[]).await;
     (guard, dir, base)
 }
 
@@ -277,5 +290,192 @@ async fn assert_speech_presets_and_unload(
         unload_all["unloaded"],
         json!(["irodori", "mio-tts"]),
         "all engines unloaded"
+    );
+}
+
+#[tokio::test]
+async fn two_instances_sharing_backends_isolate_miotts_presets_and_comfyui_traces() {
+    let irodori = MockComfyUi::start().await;
+    let mio = MockMioTts::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let port_1 = free_port();
+    let port_2 = free_port();
+    let shared_cfg = dir.path().join("config.yaml");
+    std::fs::write(
+        &shared_cfg,
+        format!(
+            "port: {port_1}\nengines:\n  irodori:\n    url: {}\n  mio-tts:\n    url: {}\n",
+            irodori.url(),
+            mio.url()
+        ),
+    )
+    .unwrap();
+
+    let (_desk_1, base_1) =
+        start_desk_with_env(&shared_cfg, &dir.path().join("state-1"), port_1, &[]).await;
+    let (_desk_2, base_2) = start_desk_with_env(
+        &shared_cfg,
+        &dir.path().join("state-2"),
+        port_2,
+        &[("VOICE_DESK_CLEAN_COMFYUI", "true")],
+    )
+    .await;
+    let http = reqwest::Client::new();
+
+    assert_miotts_preset_isolation(&http, &mio, &base_1, &base_2).await;
+    assert_comfyui_trace_isolation(&http, &irodori, &base_2).await;
+}
+
+async fn get_json(http: &reqwest::Client, url: String) -> Value {
+    http.get(url).send().await.unwrap().json().await.unwrap()
+}
+
+async fn assert_miotts_preset_isolation(
+    http: &reqwest::Client,
+    mio: &MockMioTts,
+    base_1: &str,
+    base_2: &str,
+) {
+    let wav_bytes = mock_comfyui::silent_wav_bytes();
+    let preset_form = reqwest::multipart::Form::new()
+        .text("preset_id", "alt_only_voice")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(wav_bytes).file_name("alt.wav"),
+        );
+    let created: Value = http
+        .post(format!("{base_2}/api/engines/mio-tts/presets"))
+        .multipart(preset_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        created["custom"],
+        json!(["alt_only_voice"]),
+        "instance 2 lists its custom preset"
+    );
+    assert!(
+        mio.shared_custom_presets().is_empty(),
+        "shared voice-desk-miotts presets directory stays clean"
+    );
+
+    let list_1 = get_json(http, format!("{base_1}/api/engines/mio-tts/presets")).await;
+    assert_eq!(
+        list_1["custom"],
+        json!([]),
+        "instance 1 sees zero custom presets from instance 2"
+    );
+    let info_1 = get_json(http, format!("{base_1}/api/info")).await;
+    assert_eq!(
+        info_1["engines"][1]["custom_presets"],
+        json!([]),
+        "instance 1 /api/info hides instance 2 custom presets"
+    );
+
+    let synth_leak = http
+        .post(format!("{base_1}/api/generate"))
+        .json(&json!({
+            "engine": "mio-tts",
+            "preset_id": "alt_only_voice",
+            "text": "漏洩確認"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        synth_leak.status(),
+        404,
+        "instance 1 cannot synthesize with instance 2's custom preset"
+    );
+
+    let del_leak = http
+        .delete(format!(
+            "{base_1}/api/engines/mio-tts/presets/alt_only_voice"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        del_leak.status(),
+        404,
+        "instance 1 cannot delete instance 2's custom preset"
+    );
+
+    let synth_2 = http
+        .post(format!("{base_2}/api/generate"))
+        .json(&json!({
+            "engine": "mio-tts",
+            "preset_id": "alt_only_voice",
+            "text": "分離プリセットで合成"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        synth_2.status(),
+        200,
+        "instance 2 synthesizes with its local custom preset"
+    );
+    let mio_reqs = mio.tts_requests();
+    assert_eq!(
+        mio_reqs.last().unwrap()["reference"]["type"],
+        "embedding",
+        "custom preset synthesis sends inline embedding rather than shared preset_id"
+    );
+}
+
+async fn assert_comfyui_trace_isolation(
+    http: &reqwest::Client,
+    irodori: &MockComfyUi,
+    base_2: &str,
+) {
+    let ref_form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"INSTANCE-2-PRIVATE-REF".to_vec()).file_name("ref.wav"),
+    );
+    let uploaded_ref: Value = http
+        .post(format!("{base_2}/api/references"))
+        .multipart(ref_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ref_id = uploaded_ref["id"].as_i64().unwrap();
+
+    let irodori_2 = http
+        .post(format!("{base_2}/api/generate"))
+        .json(&json!({
+            "engine": "irodori",
+            "mode": "clone",
+            "reference_ids": [ref_id],
+            "text": "第2インスタンス生成"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(irodori_2.status(), 200, "instance 2 irodori clone succeeds");
+
+    let prompts = irodori.state().prompts();
+    let (pid_2, graph_2) = prompts.last().unwrap();
+    let up_name = graph_2["ref_load"]["inputs"]["files"]["__value__"][0]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("voice-desk/");
+    assert!(
+        !irodori.state().has_history(pid_2),
+        "instance 2 prompt history wiped from shared ComfyUI"
+    );
+    assert_eq!(
+        irodori
+            .state()
+            .input_file("irodori_references/voice-desk", up_name)
+            .as_deref(),
+        Some(voice_desk::audio::silent_wav().as_slice()),
+        "instance 2 uploaded reference blanked in shared ComfyUI"
     );
 }

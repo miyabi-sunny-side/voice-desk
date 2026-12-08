@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::{
     engine::{Engine, EngineError},
     generation::{GenerateRequest, MODELS},
+    mio_presets::{self, PresetStoreError},
 };
 
 pub const ENGINE_IRODORI: &str = "irodori";
@@ -82,6 +83,8 @@ pub struct SynthResult {
 #[derive(Debug)]
 pub enum BackendError {
     BadRequest(String),
+    Forbidden(String),
+    NotFound(String),
     Unavailable(String),
     Upstream {
         message: String,
@@ -190,9 +193,8 @@ impl TtsBackend for IrodoriBackend {
             let base_seed = crate::generation::parse_seed(&req.irodori.seed, fallback_seed)
                 .map_err(BackendError::BadRequest)?;
 
-            let mut uploaded_refs = Vec::new();
+            let mut upload_guard = self.engine.reference_upload_guard();
             if req.irodori.uses_references() {
-                uploaded_refs.reserve(req.references.len());
                 for path in &req.references {
                     let extension = path
                         .extension()
@@ -206,15 +208,15 @@ impl TtsBackend for IrodoriBackend {
                         .upload_reference(bytes, extension)
                         .await
                         .map_err(map_irodori_error)?;
-                    uploaded_refs.push(uploaded);
+                    upload_guard.push(uploaded);
                 }
             }
 
-            let output_prefix = format!("vd_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
             let (workflow, save_ids) = req
                 .irodori
-                .build_comfy_workflow(&req.text_applied, &uploaded_refs, base_seed, &output_prefix)
+                .build_comfy_workflow(&req.text_applied, upload_guard.names(), base_seed)
                 .map_err(BackendError::BadRequest)?;
+            let uploaded_refs = upload_guard.disarm_into_names();
             let comfy_mode = req
                 .irodori
                 .resolve_comfy_mode(!uploaded_refs.is_empty())
@@ -228,7 +230,7 @@ impl TtsBackend for IrodoriBackend {
 
             let executed = self
                 .engine
-                .execute_workflow(&workflow, &save_ids)
+                .execute_workflow(&workflow, &save_ids, &uploaded_refs)
                 .await
                 .map_err(map_irodori_error)?;
 
@@ -272,25 +274,41 @@ fn map_irodori_error(error: EngineError) -> BackendError {
     }
 }
 
-/// `MioTTS` HTTP backend (`voice-desk-miotts`).
+fn map_preset_store_error(error: PresetStoreError) -> BackendError {
+    match error {
+        PresetStoreError::InvalidId(msg) | PresetStoreError::InvalidPayload(msg) => {
+            BackendError::BadRequest(msg)
+        }
+        PresetStoreError::BuiltinProtected(msg) => BackendError::Forbidden(msg),
+        PresetStoreError::NotFound(msg) => BackendError::NotFound(msg),
+        PresetStoreError::Io(msg) => BackendError::Upstream {
+            message: msg,
+            log: None,
+        },
+    }
+}
+
+/// `MioTTS` HTTP backend (`voice-desk-miotts`) with instance-local custom preset storage.
 #[derive(Clone)]
 pub struct MioTtsBackend {
     url: String,
     client: reqwest::Client,
+    custom_presets_dir: PathBuf,
 }
 
 impl MioTtsBackend {
-    pub fn new(url: &str) -> Self {
+    pub fn new(url: &str, custom_presets_dir: PathBuf) -> Self {
         Self {
             url: url.trim_end_matches('/').to_owned(),
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .build()
                 .expect("HTTP client"),
+            custom_presets_dir,
         }
     }
 
-    pub async fn list_presets(&self) -> Result<Value, BackendError> {
+    async fn fetch_upstream_builtins(&self) -> Result<Vec<String>, BackendError> {
         let url = format!("{}/v1/presets", self.url);
         let resp = self
             .client
@@ -298,7 +316,23 @@ impl MioTtsBackend {
             .send()
             .await
             .map_err(|e| BackendError::Unavailable(format!("{url}: {e}")))?;
-        parse_mio_json(resp, &url).await
+        let parsed = parse_mio_json(resp, &url).await?;
+        let source = parsed
+            .get("builtin")
+            .and_then(Value::as_array)
+            .or_else(|| parsed.get("presets").and_then(Value::as_array));
+        Ok(source
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .filter(|id| mio_presets::is_builtin(id))
+            .collect())
+    }
+
+    pub async fn list_presets(&self) -> Result<Value, BackendError> {
+        let builtin = self.fetch_upstream_builtins().await?;
+        let custom = mio_presets::list_custom_presets(&self.custom_presets_dir);
+        Ok(mio_presets::merge_preset_listing(&builtin, custom))
     }
 
     pub async fn save_preset(
@@ -307,11 +341,16 @@ impl MioTtsBackend {
         filename: &str,
         audio_bytes: Vec<u8>,
     ) -> Result<Value, BackendError> {
-        let url = format!("{}/v1/presets", self.url);
+        let cleaned = mio_presets::validate_preset_id(preset_id).map_err(map_preset_store_error)?;
+        if mio_presets::is_builtin(&cleaned) {
+            return Err(BackendError::Forbidden(format!(
+                "既定プリセット {cleaned} は上書きできません。"
+            )));
+        }
+
+        let url = format!("{}/v1/embeddings", self.url);
         let part = reqwest::multipart::Part::bytes(audio_bytes).file_name(filename.to_owned());
-        let form = reqwest::multipart::Form::new()
-            .text("preset_id", preset_id.to_owned())
-            .part("file", part);
+        let form = reqwest::multipart::Form::new().part("file", part);
         let resp = self
             .client
             .post(&url)
@@ -319,18 +358,67 @@ impl MioTtsBackend {
             .send()
             .await
             .map_err(|e| BackendError::Unavailable(format!("{url}: {e}")))?;
-        parse_mio_json(resp, &url).await
+        if !resp.status().is_success() {
+            return Err(parse_mio_json(resp, &url)
+                .await
+                .expect_err("non-success status returns error"));
+        }
+        let st_bytes = resp.bytes().await.map_err(|e| BackendError::Upstream {
+            message: format!("MioTTS 埋め込み応答の読み取りに失敗しました: {e}"),
+            log: None,
+        })?;
+        mio_presets::save_custom_preset_bytes(&self.custom_presets_dir, &cleaned, &st_bytes)
+            .map_err(map_preset_store_error)?;
+        let listing = self.list_presets().await?;
+        Ok(json!({
+            "preset_id": cleaned,
+            "presets": listing["presets"],
+            "builtin": listing["builtin"],
+            "custom": listing["custom"],
+        }))
     }
 
     pub async fn delete_preset(&self, preset_id: &str) -> Result<Value, BackendError> {
-        let url = format!("{}/v1/presets/{preset_id}", self.url);
-        let resp = self
-            .client
-            .delete(&url)
-            .send()
-            .await
-            .map_err(|e| BackendError::Unavailable(format!("{url}: {e}")))?;
-        parse_mio_json(resp, &url).await
+        let deleted = mio_presets::delete_custom_preset_file(&self.custom_presets_dir, preset_id)
+            .map_err(map_preset_store_error)?;
+        let builtin = self.fetch_upstream_builtins().await.unwrap_or_default();
+        let custom = mio_presets::list_custom_presets(&self.custom_presets_dir);
+        let listing = mio_presets::merge_preset_listing(&builtin, custom);
+        Ok(json!({
+            "deleted": deleted,
+            "presets": listing["presets"],
+            "builtin": listing["builtin"],
+            "custom": listing["custom"],
+        }))
+    }
+
+    async fn resolve_default_reference(&self) -> Result<Value, BackendError> {
+        let builtin = self.fetch_upstream_builtins().await?;
+        let picked_builtin = if builtin.iter().any(|p| p == "jp_female") {
+            Some("jp_female".to_owned())
+        } else {
+            builtin.into_iter().next()
+        };
+        if let Some(id) = picked_builtin {
+            return Ok(json!({
+                "type": "preset",
+                "preset_id": id,
+            }));
+        }
+        for id in mio_presets::list_custom_presets(&self.custom_presets_dir) {
+            if let Some(st_bytes) =
+                mio_presets::load_custom_preset_bytes(&self.custom_presets_dir, &id)
+                    .map_err(map_preset_store_error)?
+            {
+                return Ok(json!({
+                    "type": "embedding",
+                    "data": BASE64.encode(st_bytes),
+                }));
+            }
+        }
+        Err(BackendError::BadRequest(
+            "参照音声またはプリセットを指定してください。".to_owned(),
+        ))
     }
 }
 
@@ -349,7 +437,11 @@ async fn parse_mio_json(resp: reqwest::Response, url: &str) -> Result<Value, Bac
         .as_str()
         .unwrap_or("MioTTS でエラーが発生しました。")
         .to_owned();
-    if status.is_client_error() {
+    if status == reqwest::StatusCode::FORBIDDEN {
+        Err(BackendError::Forbidden(detail))
+    } else if status == reqwest::StatusCode::NOT_FOUND {
+        Err(BackendError::NotFound(detail))
+    } else if status.is_client_error() {
         Err(BackendError::BadRequest(detail))
     } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
         Err(BackendError::Unavailable(format!("{url}: {detail}")))
@@ -459,17 +551,34 @@ impl TtsBackend for MioTtsBackend {
                     "type": "base64",
                     "data": BASE64.encode(bytes),
                 }))
+            } else if let Some(raw_preset) = req
+                .preset_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cleaned =
+                    mio_presets::validate_preset_id(raw_preset).map_err(map_preset_store_error)?;
+                if let Some(st_bytes) =
+                    mio_presets::load_custom_preset_bytes(&self.custom_presets_dir, &cleaned)
+                        .map_err(map_preset_store_error)?
+                {
+                    Some(json!({
+                        "type": "embedding",
+                        "data": BASE64.encode(st_bytes),
+                    }))
+                } else if mio_presets::is_builtin(&cleaned) {
+                    Some(json!({
+                        "type": "preset",
+                        "preset_id": cleaned,
+                    }))
+                } else {
+                    return Err(BackendError::NotFound(format!(
+                        "プリセットが見つかりません: {cleaned}"
+                    )));
+                }
             } else {
-                req.preset_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|preset_id| {
-                        json!({
-                            "type": "preset",
-                            "preset_id": preset_id,
-                        })
-                    })
+                Some(self.resolve_default_reference().await?)
             };
 
             let mut llm = serde_json::to_value(&req.llm).unwrap_or_else(|_| json!({}));
@@ -562,10 +671,14 @@ pub struct BackendRegistry {
 }
 
 impl BackendRegistry {
-    pub fn new(irodori: Option<Arc<Engine>>, mio_tts_url: Option<&str>) -> Self {
+    pub fn new(
+        irodori: Option<Arc<Engine>>,
+        mio_tts_url: Option<&str>,
+        mio_custom_presets_dir: PathBuf,
+    ) -> Self {
         Self {
             irodori: irodori.map(|e| Arc::new(IrodoriBackend::new(e))),
-            mio_tts: mio_tts_url.map(|u| Arc::new(MioTtsBackend::new(u))),
+            mio_tts: mio_tts_url.map(|u| Arc::new(MioTtsBackend::new(u, mio_custom_presets_dir))),
         }
     }
 

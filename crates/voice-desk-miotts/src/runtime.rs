@@ -190,6 +190,7 @@ fn map_worker_error(err: WorkerError) -> RuntimeError {
 
 enum ResolvedReference {
     Preset(String),
+    Embedding(Vec<f32>),
     RawAudio(Vec<u8>),
 }
 
@@ -393,6 +394,18 @@ impl MioSupervisor {
                     let cleaned = presets::validate_preset_id(raw_id)?;
                     return Ok(ResolvedReference::Preset(cleaned));
                 }
+                "embedding" => {
+                    let encoded = ref_cfg
+                        .data
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| RuntimeError::bad_request("話者埋め込みが空です。"))?;
+                    let decoded = BASE64.decode(encoded).map_err(|e| {
+                        RuntimeError::bad_request(format!("話者埋め込みの base64 が不正です: {e}"))
+                    })?;
+                    let emb = presets::decode_safetensors(&decoded)?;
+                    return Ok(ResolvedReference::Embedding(emb));
+                }
                 "base64" => {
                     let encoded = ref_cfg
                         .data
@@ -412,10 +425,10 @@ impl MioSupervisor {
             }
         }
         let listing = self.list_presets();
-        let fallback = if listing.presets.iter().any(|p| p == "jp_female") {
+        let fallback = if listing.builtin.iter().any(|p| p == "jp_female") {
             Some("jp_female".to_owned())
         } else {
-            listing.presets.into_iter().next()
+            listing.builtin.into_iter().next()
         };
         fallback.map(ResolvedReference::Preset).ok_or_else(|| {
             RuntimeError::bad_request("参照音声またはプリセットを指定してください。")
@@ -474,6 +487,7 @@ impl MioSupervisor {
                     presets::load_preset_embedding(&self.inner.config.presets_dir, &preset_id)?;
                 (Some(emb), None)
             }
+            ResolvedReference::Embedding(emb) => (Some(emb), None),
             ResolvedReference::RawAudio(raw) => {
                 if raw.len() > max_ref_bytes {
                     return Err(RuntimeError::bad_request(format!(
@@ -609,18 +623,11 @@ impl MioSupervisor {
         })
     }
 
-    pub async fn save_preset(
+    async fn encode_speaker_from_audio(
         &self,
-        preset_id: &str,
         filename: Option<&str>,
         audio_bytes: &[u8],
-    ) -> Result<(String, PresetListing), RuntimeError> {
-        let cleaned = presets::validate_preset_id(preset_id)?;
-        if presets::is_builtin(&cleaned) {
-            return Err(RuntimeError::forbidden(format!(
-                "既定プリセット {cleaned} は上書きできません。"
-            )));
-        }
+    ) -> Result<Vec<f32>, RuntimeError> {
         audio::validate_upload_extension(filename)?;
         if audio_bytes.is_empty() {
             return Err(RuntimeError::bad_request("音声ファイルが空です。"));
@@ -674,8 +681,6 @@ impl MioSupervisor {
             }
         };
 
-        let save_res =
-            presets::save_custom_preset(&self.inner.config.presets_dir, &cleaned, &embedding);
         if self.inner.config.idle_unload_seconds == Some(0.0) {
             self.unload_locked().await;
             freed_on_release = true;
@@ -686,7 +691,38 @@ impl MioSupervisor {
         if !freed_on_release {
             self.schedule_idle();
         }
-        save_res?;
+        Ok(embedding)
+    }
+
+    /// Extracts a 128-dim speaker embedding as `.safetensors` bytes without persisting to disk.
+    pub async fn encode_embedding(
+        &self,
+        filename: Option<&str>,
+        audio_bytes: &[u8],
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let embedding = self
+            .encode_speaker_from_audio(filename, audio_bytes)
+            .await?;
+        Ok(presets::encode_safetensors(&embedding)?)
+    }
+
+    pub async fn save_preset(
+        &self,
+        preset_id: &str,
+        filename: Option<&str>,
+        audio_bytes: &[u8],
+    ) -> Result<(String, PresetListing), RuntimeError> {
+        let cleaned = presets::validate_preset_id(preset_id)?;
+        if presets::is_builtin(&cleaned) {
+            return Err(RuntimeError::forbidden(format!(
+                "既定プリセット {cleaned} は上書きできません。"
+            )));
+        }
+        let embedding = self
+            .encode_speaker_from_audio(filename, audio_bytes)
+            .await?;
+        let _work = self.inner.work_lock.lock().await;
+        presets::save_custom_preset(&self.inner.config.presets_dir, &cleaned, &embedding)?;
         Ok((cleaned, self.list_presets()))
     }
 

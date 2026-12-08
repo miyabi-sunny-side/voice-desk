@@ -686,8 +686,11 @@ impl GenerateRequest {
         }
     }
 
-    /// Builds a `ComfyUI` prompt workflow graph for `IrodoriTTSGenerate` + `IrodoriTTSSaveAudio`
+    /// Builds a `ComfyUI` prompt workflow graph for `IrodoriTTSGenerate` + `PreviewAudio`
     /// (plus `IrodoriTTSLoadReferenceAudios` when references are required).
+    ///
+    /// Uses `PreviewAudio` (`type=temp`) rather than `IrodoriTTSSaveAudio` so `ComfyUI`'s
+    /// `output/` directory is never written to.
     ///
     /// Returns `(prompt_graph, save_node_ids)` where `save_node_ids` is ordered by candidate index.
     pub fn build_comfy_workflow(
@@ -695,7 +698,6 @@ impl GenerateRequest {
         text_applied: &str,
         uploaded_references: &[String],
         base_seed: u64,
-        output_prefix: &str,
     ) -> Result<(Value, Vec<String>), String> {
         let comfy_mode = self.resolve_comfy_mode(!uploaded_references.is_empty())?;
         let use_reference = matches!(comfy_mode, "text_reference" | "text_caption_reference");
@@ -727,14 +729,9 @@ impl GenerateRequest {
             graph.insert(
                 save_id.clone(),
                 json!({
-                    "class_type": "IrodoriTTSSaveAudio",
+                    "class_type": "PreviewAudio",
                     "inputs": {
                         "audio": [gen_id, 0],
-                        "filename_prefix": format!("{output_prefix}_{:02}", index + 1),
-                        "directory": "voice-desk",
-                        "format": "wav",
-                        "bitrate": "192",
-                        "bit_depth": "16",
                     },
                 }),
             );
@@ -1055,9 +1052,7 @@ mod tests {
         req.codec_device = "cpu".into();
 
         // design with caption -> text_caption, 2 candidates with incrementing seeds
-        let (graph, save_ids) = req
-            .build_comfy_workflow("いろどり", &[], 42, "vd_test")
-            .unwrap();
+        let (graph, save_ids) = req.build_comfy_workflow("いろどり", &[], 42).unwrap();
         assert_eq!(save_ids, ["save_0", "save_1"]);
         assert!(
             graph.get("ref_load").is_none(),
@@ -1074,17 +1069,15 @@ mod tests {
             graph["gen_0"]["inputs"]["model_name"],
             "Irodori-TTS-v4.1-Small"
         );
-        assert_eq!(graph["save_0"]["class_type"], "IrodoriTTSSaveAudio");
+        assert_eq!(graph["save_0"]["class_type"], "PreviewAudio");
         assert_eq!(graph["save_0"]["inputs"]["audio"], json!(["gen_0", 0]));
-        assert_eq!(graph["save_0"]["inputs"]["format"], "wav");
-        assert_eq!(graph["save_1"]["inputs"]["filename_prefix"], "vd_test_02");
+        assert_eq!(graph["save_1"]["class_type"], "PreviewAudio");
+        assert_eq!(graph["save_1"]["inputs"]["audio"], json!(["gen_1", 0]));
 
         // design with empty caption falls back to "text" so ComfyUI does not reject blank caption
         req.caption.clear();
         req.num_candidates = 1;
-        let (graph, _) = req
-            .build_comfy_workflow("いろどり", &[], 7, "vd_test")
-            .unwrap();
+        let (graph, _) = req.build_comfy_workflow("いろどり", &[], 7).unwrap();
         assert_eq!(graph["gen_0"]["inputs"]["mode"], "text");
         assert_eq!(graph["gen_0"]["inputs"]["caption"], "");
 
@@ -1092,9 +1085,7 @@ mod tests {
         req.mode = "clone".into();
         req.caption = "無視される".into();
         let refs = vec!["ref_b.m4a".to_owned(), "ref_a.wav".to_owned()];
-        let (graph, _) = req
-            .build_comfy_workflow("似せます", &refs, 99, "vd_ref")
-            .unwrap();
+        let (graph, _) = req.build_comfy_workflow("似せます", &refs, 99).unwrap();
         assert_eq!(
             graph["ref_load"]["class_type"],
             "IrodoriTTSLoadReferenceAudios"
@@ -1113,25 +1104,19 @@ mod tests {
         // both with caption -> text_caption_reference
         req.mode = "both".into();
         req.caption = "明るく".into();
-        let (graph, _) = req
-            .build_comfy_workflow("両方", &refs, 10, "vd_both")
-            .unwrap();
+        let (graph, _) = req.build_comfy_workflow("両方", &refs, 10).unwrap();
         assert_eq!(graph["gen_0"]["inputs"]["mode"], "text_caption_reference");
         assert_eq!(graph["gen_0"]["inputs"]["caption"], "明るく");
 
         // both without caption -> text_reference
         req.caption = "  ".into();
-        let (graph, _) = req
-            .build_comfy_workflow("参照のみ", &refs, 10, "vd_both")
-            .unwrap();
+        let (graph, _) = req.build_comfy_workflow("参照のみ", &refs, 10).unwrap();
         assert_eq!(graph["gen_0"]["inputs"]["mode"], "text_reference");
 
         // auto ignores references and caption
         req.mode = "auto".into();
         req.caption = "無視".into();
-        let (graph, _) = req
-            .build_comfy_workflow("おまかせ", &refs, 10, "vd_auto")
-            .unwrap();
+        let (graph, _) = req.build_comfy_workflow("おまかせ", &refs, 10).unwrap();
         assert_eq!(graph["gen_0"]["inputs"]["mode"], "text");
         assert_eq!(graph["gen_0"]["inputs"]["caption"], "");
         assert!(graph.get("ref_load").is_none(), "auto mode omits ref_load");
@@ -1140,12 +1125,12 @@ mod tests {
     #[test]
     fn blank_steps_take_the_model_default_and_comfy_model_names_strip_owner() {
         let mut req = request();
-        let (g, _) = req.build_comfy_workflow("a", &[], 1, "p").unwrap();
+        let (g, _) = req.build_comfy_workflow("a", &[], 1).unwrap();
         assert_eq!(g["gen_0"]["inputs"]["steps"], 40);
         assert_eq!(g["gen_0"]["inputs"]["model_name"], "Irodori-TTS-v4.1-Small");
 
         req.model = "Aratako/Irodori-TTS-v4.1-Small-MF".into();
-        let (g, _) = req.build_comfy_workflow("a", &[], 1, "p").unwrap();
+        let (g, _) = req.build_comfy_workflow("a", &[], 1).unwrap();
         assert_eq!(g["gen_0"]["inputs"]["steps"], 4);
         assert_eq!(
             g["gen_0"]["inputs"]["model_name"],
@@ -1153,7 +1138,7 @@ mod tests {
         );
 
         req.num_steps = Some(8);
-        let (g, _) = req.build_comfy_workflow("a", &[], 1, "p").unwrap();
+        let (g, _) = req.build_comfy_workflow("a", &[], 1).unwrap();
         assert_eq!(g["gen_0"]["inputs"]["steps"], 8);
 
         assert_eq!(

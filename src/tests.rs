@@ -337,7 +337,7 @@ async fn a_voice_from_the_history_fixes_model_style_and_reference() {
     assert_eq!(generation["voice_id"], voice["id"]);
     let log = generation["log"].as_str().unwrap();
     assert!(log.contains("steps: 4"), "MF runs its own steps: {log}");
-    assert!(log.contains("references: [\"vd-ref-"), "{log}");
+    assert!(log.contains("references: [\"voice-desk/vd-ref-"), "{log}");
 
     let stale = server
         .call(
@@ -839,7 +839,7 @@ async fn uploaded_references_reach_the_engine_in_order() {
     .await;
     let log = body["log"].as_str().unwrap();
     assert!(
-        log.contains(".m4a\",\"vd-ref-") && log.contains(".wav\"]"),
+        log.contains(".m4a\",\"voice-desk/vd-ref-") && log.contains(".wav\"]"),
         "reference uploads arrive in order: {log}"
     );
     assert_eq!(body["generations"][0]["reference_ids"], json!(ids));

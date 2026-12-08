@@ -8,6 +8,7 @@ voice-desk は Rust (axum) のサーバーと Svelte 5 の画面、外部 TTS �
                      ├─ <state>/audio/*.wav           生成した音声
                      ├─ <state>/voices/*.wav          話者の参照音声 (WAV に変換した複製)
                      ├─ <state>/references/*          アップロードした参照音声
+                     ├─ <state>/mio-presets/*.safetensors  MioTTS のカスタム話者プリセット
                      ├─ ComfyUI HTTP/WS API (engines.irodori.url)
                      │   └─ comfy-router / ComfyUI (ComfyUI-IrodoriTTS ノード群)
                      └─ MioTTS HTTP API (engines.mio-tts.url、任意)
@@ -18,9 +19,9 @@ voice-desk は Rust (axum) のサーバーと Svelte 5 の画面、外部 TTS �
 `IrodoriBackend`（`src/backend.rs`・`src/engine.rs`）は標準 ComfyUI HTTP/WebSocket API を話す純 Rust クライアントです。ComfyUI 本体と `comfy-router`（既定 `http://127.0.0.1:8187`）のどちらにもそのまま接続できます。
 
 - 能力確認は `GET /object_info/IrodoriTTSGenerate` と `GET /system_stats` から利用可能な機器（`cuda` / `cpu`）・精度（`bf16` / `fp32`）・GPU 世代を取得します。モデル定義（`src/generation.rs` の `MODELS`）と絵文字パレット（`EMOJI_PALETTE`）は Rust 側が保持しているため、起動直後から画面の一覧・入力補助が欠けません。
-- `clone`・`both` モードでは参照音声ファイルを `POST /upload/image`（`type=input`、`subfolder=irodori_references`、`overwrite=true`）で内容ハッシュ名のファイルとして配置し、`IrodoriTTSLoadReferenceAudios` ノードへ順序どおりに渡します。複数ファイルの参照にも対応します。
-- `GenerateRequest::build_comfy_workflow` が 1 回の `POST /prompt`（正規形 UUID v4 の `prompt_id` と `client_id`）に、候補数分の `IrodoriTTSGenerate` と `IrodoriTTSSaveAudio`（WAV 16-bit）ペアをまとめて投入します。候補 `i` は `base_seed + i` を使い、同一プロンプト内でロード済みモデルを再利用します。`mode` は `auto` → `text`、`design` → `text_caption`（caption 空欄時は `text`）、`clone` → `text_reference`、`both` → `text_caption_reference`（caption 空欄時は `text_reference`）に対応します。
-- 完了待ちは `/ws?clientId=<uuid>` へ接続できる場合に WebSocket イベント（`executing` / `execution_success` / `execution_error` / `execution_interrupted`）と `/history/{prompt_id}` ポーリングを併用します。`comfy-router` など `/ws` を持たない経路では即座に `/history/{prompt_id}` と `/queue` 監視へ切り替わります。完了後、`outputs[save_i].audio[0]` を `GET /view` で取得します。
+- `clone`・`both` モードでは参照音声ファイルを `POST /upload/image`（`type=input`、`subfolder=irodori_references/voice-desk`、`overwrite=true`）で配置し、`IrodoriTTSLoadReferenceAudios` ノードへ `voice-desk/<name>` として順序どおりに渡します。複数ファイルの参照にも対応します。`clean_comfyui: true`（または `VOICE_DESK_CLEAN_COMFYUI=true`）のときはプロンプトごとにランダム UUID ファイル名を使い、生成完了・失敗・中断後に無音 WAV で上書きして `POST /history`（`{"delete": [prompt_id]}`）で履歴を消します。
+- `GenerateRequest::build_comfy_workflow` が 1 回の `POST /prompt`（正規形 UUID v4 の `prompt_id` と `client_id`）に、候補数分の `IrodoriTTSGenerate` と `PreviewAudio`（`type=temp`、ComfyUI の `output/` を汚さない一時 FLAC 出力）ペアをまとめて投入します。候補 `i` は `base_seed + i` を使い、同一プロンプト内でロード済みモデルを再利用します。`mode` は `auto` → `text`、`design` → `text_caption`（caption 空欄時は `text`）、`clone` → `text_reference`、`both` → `text_caption_reference`（caption 空欄時は `text_reference`）に対応します。
+- 完了待ちは `/ws?clientId=<uuid>` へ接続できる場合に WebSocket イベント（`executing` / `execution_success` / `execution_error` / `execution_interrupted`）と `/history/{prompt_id}` ポーリングを併用します。`comfy-router` など `/ws` を持たない経路では即座に `/history/{prompt_id}` と `/queue` 監視へ切り替わります。完了後、`outputs[save_i].audio[0]` を `GET /view` で取得し、FLAC などの非 WAV 応答は `ffmpeg` で 16-bit PCM WAV に変換します。
 - 実行中テイクがキャンセルされたときは、進行中のフューチャーがドロップされると `PromptInterruptGuard` が自動で `POST /queue`（削除）と `POST /interrupt`（`{"prompt_id": ...}`）を送ります。`POST /api/unload` は `POST /free`（`{"unload_models": true, "free_memory": true}`）を送ります。
 - ComfyUI へ接続できない場合や `IrodoriTTSGenerate` ノードが無い場合は `503`、実行エラーや途中切断は `502`（`log` に例外トレースや詳細を添付）として返します。
 - 読み辞書の置換・話速・末尾の無音・SQLite 記録・最終 WAV 保存はすべて voice-desk サーバーが持ちます。ブラウザを閉じても生成は最後まで進み、記録されます。
@@ -29,10 +30,10 @@ voice-desk は Rust (axum) のサーバーと Svelte 5 の画面、外部 TTS �
 
 MioTTS バックエンドは常駐 HTTP 監督（`voice-desk-miotts`・CUDA 非依存）と短命の `candle` 推論ワーカー子プロセス（`voice-desk-miotts-worker`・CUDA は `--features cuda` で隔離）、および外部 `llama-server`（OpenAI 互換 API）の 3 プロセスで構成されます。
 
-- 監督プロセスが `GET /health`・`GET /v1/models`・`GET /v1/presets`・`POST /v1/presets`・`DELETE /v1/presets/{id}`・`POST /v1/tts`・`POST /v1/tts/file`・`POST /unload` を提供し、言語判定・日本語正規化・`<|s_N|>` トークン抽出・44.1 kHz WAV エンコード・参照音声デコード（Symphonia / Rubato、非対応形式のみ短命 `ffmpeg` パイプ）と `comfy-router` GPU リースの取得・更新・解放を担います。
+- 監督プロセスが `GET /health`・`GET /v1/models`・`GET /v1/presets`・`POST /v1/presets`・`DELETE /v1/presets/{id}`・`POST /v1/embeddings`・`POST /v1/tts`・`POST /v1/tts/file`・`POST /unload` を提供し、言語判定・日本語正規化・`<|s_N|>` トークン抽出・44.1 kHz WAV エンコード・参照音声デコード（Symphonia / Rubato、非対応形式のみ短命 `ffmpeg` パイプ）と `comfy-router` GPU リースの取得・更新・解放を担います。
 - 推論ワーカーは標準入出力の NDJSON で監督と通信し、`Aratako/MioCodec-25Hz-44.1kHz-v2` の `WaveDecoder`（FSQ・RoPE + AdaLN-Zero Transformer・SnakeBeta UpSampler・iSTFTHead）および参照音声の話者埋め込み抽出（`WavLM Base Plus` 1〜2 層 + `GlobalEncoder` → 128 次元ベクトル）を遅延ロードで実行します。
 - 連続ジョブは `MIOTTS_IDLE_UNLOAD_SECONDS`（既定 60 秒、`0` で即終了）の間だけワーカーを再利用し、アイドル満了・`POST /unload`・OOM・終了時にワーカーを終了・回収して VRAM 0 MiB・ワーカー RAM 0 B へ戻します。
-- 話者プリセットは `.safetensors`（128 次元 `F32` テンソル `global_embedding`）で保存し、`voice-desk-miotts migrate-presets` で既存 `.pt` ファイルから変換できます。既定プリセット（`en_female`・`en_male`・`jp_female`・`jp_male`）の上書き・削除は拒否します。
+- 話者プリセットは `.safetensors`（128 次元 `F32` テンソル `global_embedding`）で扱います。`voice-desk` からのカスタムプリセット登録は `POST /v1/embeddings` で埋め込みバイト列だけをステートレスに抽出し、各インスタンスの `<state>/mio-presets/` へ保存して合成時に `reference.type = "embedding"` としてインライン送信するため、複数インスタンスが 1 つの `voice-desk-miotts` を共有してもカスタムプリセットは混ざりません。既定プリセット（`en_female`・`en_male`・`jp_female`・`jp_male`）の上書き・削除は拒否します。
 
 ## 記録とファイルの整合
 

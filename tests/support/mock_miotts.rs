@@ -9,7 +9,7 @@ use std::sync::{
 use axum::{
     Json, Router,
     extract::{Multipart, Path as UrlPath, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 struct MioState {
     builtin: Vec<String>,
     custom: Mutex<Vec<String>>,
+    tts_requests: Mutex<Vec<Value>>,
     unloaded: AtomicUsize,
     wav_b64: String,
 }
@@ -27,6 +28,7 @@ struct MioState {
 /// Running local `MioTTS` mock server; shuts down when dropped.
 pub struct MockMioTts {
     url: String,
+    state: Arc<MioState>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -36,6 +38,7 @@ impl MockMioTts {
         let state = Arc::new(MioState {
             builtin: vec!["jp_female".to_owned(), "jp_male".to_owned()],
             custom: Mutex::new(Vec::new()),
+            tts_requests: Mutex::new(Vec::new()),
             unloaded: AtomicUsize::new(0),
             wav_b64,
         });
@@ -48,9 +51,10 @@ impl MockMioTts {
                 get(handle_list_presets).post(handle_save_preset),
             )
             .route("/v1/presets/{preset_id}", delete(handle_delete_preset))
+            .route("/v1/embeddings", post(handle_encode_embedding))
             .route("/v1/tts", post(handle_tts))
             .route("/unload", post(handle_unload))
-            .with_state(state);
+            .with_state(Arc::clone(&state));
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -67,12 +71,29 @@ impl MockMioTts {
 
         Self {
             url: format!("http://127.0.0.1:{port}"),
+            state,
             shutdown: Some(tx),
         }
     }
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn shared_custom_presets(&self) -> Vec<String> {
+        self.state
+            .custom
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn tts_requests(&self) -> Vec<Value> {
+        self.state
+            .tts_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -218,13 +239,57 @@ async fn handle_delete_preset(
     .into_response()
 }
 
+fn fake_safetensors_embedding(seed: u8) -> Vec<u8> {
+    let header = br#"{"global_embedding":{"dtype":"F32","shape":[128],"data_offsets":[0,512]}}"#;
+    let mut out = Vec::with_capacity(8 + header.len() + 512);
+    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    out.extend_from_slice(header);
+    let val = (f32::from(seed) * 0.01).to_le_bytes();
+    for _ in 0..128 {
+        out.extend_from_slice(&val);
+    }
+    out
+}
+
+async fn handle_encode_embedding(mut multipart: Multipart) -> Response {
+    let mut file_bytes = Vec::new();
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() == Some("file")
+            && let Ok(data) = field.bytes().await
+        {
+            file_bytes = data.to_vec();
+        }
+    }
+    if file_bytes.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"detail": "missing audio file"})),
+        )
+            .into_response();
+    }
+    let seed = file_bytes.first().copied().unwrap_or(1);
+    (
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        fake_safetensors_embedding(seed),
+    )
+        .into_response()
+}
+
 async fn handle_tts(State(state): State<Arc<MioState>>, Json(req): Json<Value>) -> Response {
+    state
+        .tts_requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(req.clone());
     let model = req["llm"]["model"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or("MioTTS-1.2B-Q8_0.gguf")
         .to_owned();
-    if req["reference"]["type"] == "base64" {
+    if matches!(
+        req["reference"]["type"].as_str(),
+        Some("base64" | "embedding")
+    ) {
         let decoded = BASE64
             .decode(req["reference"]["data"].as_str().unwrap_or_default())
             .unwrap_or_default();

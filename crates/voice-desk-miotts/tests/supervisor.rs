@@ -463,6 +463,85 @@ async fn assert_preset_crud(client: &reqwest::Client, base: &str, dir: &Path) {
         .await
         .unwrap();
     assert_eq!(del_missing.status(), 404, "second delete returns 404");
+
+    assert_stateless_embedding_and_tts(client, base, dir).await;
+}
+
+async fn assert_stateless_embedding_and_tts(client: &reqwest::Client, base: &str, dir: &Path) {
+    let wav = sample_wav_bytes();
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(wav).file_name("stateless.wav"),
+    );
+    let resp = client
+        .post(format!("{base}/v1/embeddings"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "POST /v1/embeddings succeeds");
+    let st_bytes = resp.bytes().await.unwrap();
+    let decoded = voice_desk_miotts::presets::decode_safetensors(&st_bytes).unwrap();
+    assert_eq!(
+        decoded.len(),
+        EMBEDDING_DIM,
+        "128-dim safetensors embedding returned"
+    );
+
+    let listing: Value = client
+        .get(format!("{base}/v1/presets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listing["custom"],
+        json!([]),
+        "stateless embedding extraction leaves shared presets_dir untouched"
+    );
+    assert!(
+        !dir.join("stateless.safetensors").exists(),
+        "no file written to presets_dir"
+    );
+
+    let tts_ok = client
+        .post(format!("{base}/v1/tts"))
+        .json(&json!({
+            "text": "埋め込み参照での合成テスト",
+            "reference": {
+                "type": "embedding",
+                "data": BASE64.encode(&st_bytes),
+            },
+            "output": { "format": "base64" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tts_ok.status(), 200, "embedding reference tts succeeds");
+    let tts_body: Value = tts_ok.json().await.unwrap();
+    let out_wav = BASE64
+        .decode(tts_body["audio"].as_str().unwrap())
+        .expect("valid base64 wav");
+    assert!(out_wav.starts_with(b"RIFF"), "WAV header returned");
+
+    for bad_data in ["!!!not_base64!!!", &BASE64.encode(b"not-safetensors")] {
+        let bad_resp = client
+            .post(format!("{base}/v1/tts"))
+            .json(&json!({
+                "text": "不正な埋め込み",
+                "reference": { "type": "embedding", "data": bad_data },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            400,
+            "invalid embedding data {bad_data} rejected with 400"
+        );
+    }
 }
 
 async fn test_health_models_and_presets_crud() {

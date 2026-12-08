@@ -18,6 +18,7 @@ pub struct EngineEndpoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub port: u16,
+    pub clean_comfyui: bool,
     pub irodori: EngineEndpoint,
     pub mio_tts: Option<EngineEndpoint>,
 }
@@ -26,6 +27,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             port: DEFAULT_PORT,
+            clean_comfyui: false,
             irodori: EngineEndpoint {
                 url: DEFAULT_IRODORI_URL.to_owned(),
                 enabled: true,
@@ -39,6 +41,7 @@ impl Default for Settings {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     port: Option<u16>,
+    clean_comfyui: Option<bool>,
     #[serde(default)]
     engines: RawEngines,
 }
@@ -78,6 +81,9 @@ pub fn parse(yaml: &str) -> Result<Settings, String> {
         }
         settings.port = port;
     }
+    if let Some(clean) = raw.clean_comfyui {
+        settings.clean_comfyui = clean;
+    }
     if let Some(irodori) = raw.engines.irodori {
         validate_url(&irodori.url, "engines.irodori.url")?;
         irodori
@@ -96,13 +102,19 @@ pub fn parse(yaml: &str) -> Result<Settings, String> {
     Ok(settings)
 }
 
-/// Applies environment variable overrides (`PORT`, `IRODORI_ENGINE_URL`, `MIO_TTS_URL`).
+/// Applies environment variable overrides (`PORT`, `VOICE_DESK_CLEAN_COMFYUI`,
+/// `IRODORI_ENGINE_URL`, `MIO_TTS_URL`).
 pub fn apply_env<F>(settings: &mut Settings, mut env: F) -> Result<(), String>
 where
     F: FnMut(&str) -> Option<String>,
 {
     if let Some(port) = env("PORT") {
         settings.port = parse_port(&port)?;
+    }
+    if let Some(raw) = env("VOICE_DESK_CLEAN_COMFYUI")
+        && let Some(clean) = parse_bool_env(&raw, "VOICE_DESK_CLEAN_COMFYUI")?
+    {
+        settings.clean_comfyui = clean;
     }
     if let Some(url) = env("IRODORI_ENGINE_URL") {
         validate_url(&url, "IRODORI_ENGINE_URL")?;
@@ -151,6 +163,18 @@ fn parse_port(value: &str) -> Result<u16, String> {
         .ok()
         .filter(|port| *port > 0)
         .ok_or_else(|| INVALID_PORT.to_owned())
+}
+
+pub fn parse_bool_env(raw: &str, name: &str) -> Result<Option<bool>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(Some(true)),
+        "false" | "0" => Ok(Some(false)),
+        _ => Err(format!("{name}: {raw:?} must be true/false (or 1/0)")),
+    }
 }
 
 fn validate_url(url: &str, field: &str) -> Result<(), String> {
@@ -234,6 +258,40 @@ engines:
         assert!(
             apply_env(&mut s, |key| (key == "PORT").then(|| "0".into())).is_err(),
             "invalid PORT env"
+        );
+    }
+
+    #[test]
+    fn parses_clean_comfyui_from_yaml_and_env_override() {
+        let s = parse("clean_comfyui: true\n").unwrap();
+        assert!(s.clean_comfyui, "clean_comfyui enabled via YAML");
+
+        let mut s = Settings::default();
+        assert!(!s.clean_comfyui, "clean_comfyui defaults to false");
+        apply_env(&mut s, |k| {
+            (k == "VOICE_DESK_CLEAN_COMFYUI").then(|| "true".into())
+        })
+        .unwrap();
+        assert!(
+            s.clean_comfyui,
+            "VOICE_DESK_CLEAN_COMFYUI=true enables cleanup"
+        );
+
+        apply_env(&mut s, |k| {
+            (k == "VOICE_DESK_CLEAN_COMFYUI").then(|| "0".into())
+        })
+        .unwrap();
+        assert!(
+            !s.clean_comfyui,
+            "VOICE_DESK_CLEAN_COMFYUI=0 disables cleanup"
+        );
+
+        assert!(
+            apply_env(&mut s, |k| {
+                (k == "VOICE_DESK_CLEAN_COMFYUI").then(|| "maybe".into())
+            })
+            .is_err(),
+            "rejects invalid VOICE_DESK_CLEAN_COMFYUI value"
         );
     }
 }
