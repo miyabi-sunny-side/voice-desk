@@ -226,6 +226,30 @@ pub fn silent_wav_bytes() -> Vec<u8> {
 }
 
 async fn handle_object_info(UrlPath(node): UrlPath<String>) -> Response {
+    if node == "IrodoriTTSv5Generate" {
+        return Json(json!({
+            "IrodoriTTSv5Generate": {
+                "input": {
+                    "required": {
+                        "model_name": ["COMBO", {
+                            "default": "Irodori-TTS-v5-Small",
+                            "options": [
+                                "Irodori-TTS-v5-Small",
+                                "Irodori-TTS-v5-Small-Quantized/int8-weight-only",
+                                "Irodori-TTS-v5-Small-Quantized/int4-weight-only"
+                            ]
+                        }],
+                        "device": ["COMBO", {"default": "auto", "options": ["auto", "cuda", "cpu"]}],
+                        "precision": ["COMBO", {"default": "bf16", "options": ["bf16", "fp32"]}],
+                        "codec_device": ["COMBO", {"default": "cpu", "options": ["cpu", "cuda", "auto"]}]
+                    }
+                },
+                "output": ["AUDIO"],
+                "name": "IrodoriTTSv5Generate"
+            }
+        }))
+        .into_response();
+    }
     if node != "IrodoriTTSGenerate" {
         return Json(json!({})).into_response();
     }
@@ -411,7 +435,8 @@ async fn handle_prompt(
         .as_object()
         .and_then(|map| {
             map.values().find_map(|node| {
-                (node["class_type"] == "IrodoriTTSGenerate")
+                let ct = node["class_type"].as_str();
+                matches!(ct, Some("IrodoriTTSGenerate" | "IrodoriTTSv5Generate"))
                     .then(|| node["inputs"]["text"].as_str())
                     .flatten()
             })

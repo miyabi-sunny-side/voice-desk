@@ -63,7 +63,7 @@ engines:
 お手本には自分の声か、本人の同意を得た声を使ってください。
 生成履歴の音声も「話者に登録」から登録でき、その生成のモデルと話し方を引き継ぎます。
 
-Irodori-TTS のモデルは標準・Anime・MF（高速）・Large（通常・INT8・INT4）から選びます。MF は計算回数 4 回で高速に生成できます。Large の INT8・INT4 は NVIDIA GPU 専用で、INT4 は RTX 30 シリーズ以降が目安です。
+Irodori-TTS のモデルは v5（標準・INT8・INT4）・v4.1（標準・Anime・MF 高速）・v4 Large（通常・INT8・INT4）から選びます。v5 では「声質（Voice）」と「演技（Style）」を独立指定でき、登録済み話者（クローン）にもセリフ単位で演技やタグ（`<whisper>...</whisper>`・`[soft breathy giggle]` 等）を適用できます。MF は計算回数 4 回で高速に生成できます。INT8・INT4 は NVIDIA GPU 専用で、INT4 は RTX 30 シリーズ以降が目安です。
 
 ### 台本を作る
 

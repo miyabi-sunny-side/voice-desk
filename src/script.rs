@@ -28,6 +28,9 @@ pub struct Card {
     pub preset_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    /// Per-card Irodori-TTS v5 acting/style instruction (works even with a registered voice).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style_caption: Option<String>,
 }
 
 impl Default for Card {
@@ -42,6 +45,7 @@ impl Default for Card {
             model: None,
             preset_id: None,
             caption: None,
+            style_caption: None,
         }
     }
 }
@@ -134,6 +138,7 @@ impl Script {
                 .unwrap_or_else(|| GenerateRequest::default().model),
             mode: GenerateRequest::default().mode,
             caption: card.caption.clone().unwrap_or_default(),
+            style_caption: card.style_caption.clone().unwrap_or_default(),
             preset_id: card.preset_id.clone(),
             reference_ids: Vec::new(),
             ..self.settings.clone()

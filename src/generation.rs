@@ -18,6 +18,8 @@ pub struct Model {
     pub quantized: bool,
     /// Lowest CUDA compute capability the checkpoint runs on.
     pub min_cuda_capability: Option<(u32, u32)>,
+    /// True for Irodori-TTS v5 models (separate Voice/Style captions, inline/scoped tags, 60s max).
+    pub v5: bool,
 }
 
 const fn model(
@@ -34,6 +36,7 @@ const fn model(
         meanflow: false,
         quantized: false,
         min_cuda_capability: None,
+        v5: false,
     }
 }
 
@@ -44,6 +47,36 @@ pub const MODELS: &[Model] = &[
         "標準",
         40,
     ),
+    Model {
+        v5: true,
+        ..model(
+            "Aratako/Irodori-TTS-v5-Small",
+            "Irodori-TTS-v5-Small",
+            "v5（標準）",
+            40,
+        )
+    },
+    Model {
+        quantized: true,
+        v5: true,
+        ..model(
+            "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only",
+            "Irodori-TTS-v5-Small-Quantized/int8-weight-only",
+            "v5（省メモリ・INT8）",
+            40,
+        )
+    },
+    Model {
+        quantized: true,
+        min_cuda_capability: Some((8, 0)),
+        v5: true,
+        ..model(
+            "Aratako/Irodori-TTS-v5-Small-Quantized/int4-weight-only",
+            "Irodori-TTS-v5-Small-Quantized/int4-weight-only",
+            "v5（省メモリ・INT4）",
+            40,
+        )
+    },
     model(
         "phasefield-audio/Irodori-TTS-v4.1-Anime",
         "Irodori-TTS-v4.1-Anime",
@@ -88,6 +121,10 @@ pub const MODELS: &[Model] = &[
 
 pub fn find_model(id: &str) -> Option<&'static Model> {
     MODELS.iter().find(|m| m.id == id || m.comfy_name == id)
+}
+
+pub fn is_v5_model(id: &str) -> bool {
+    find_model(id).is_some_and(|m| m.v5)
 }
 
 /// Maps a `voice-desk` model identifier to ComfyUI-IrodoriTTS `model_name`.
@@ -417,6 +454,10 @@ pub struct GenerateRequest {
     pub model: String,
     pub mode: String,
     pub caption: String,
+    /// Irodori-TTS v5 Voice caption (speaker identity; mutually exclusive with reference audio).
+    pub voice_caption: String,
+    /// Irodori-TTS v5 Style caption (delivery / acting; works with voice design or reference cloning).
+    pub style_caption: String,
     pub preset_id: Option<String>,
     pub source_generation_id: Option<i64>,
     pub llm: crate::backend::MioLlmParams,
@@ -437,6 +478,9 @@ pub struct GenerateRequest {
     pub cfg_scale_text: f64,
     pub cfg_scale_caption: f64,
     pub cfg_scale_speaker: f64,
+    pub cfg_scale_voice: f64,
+    pub cfg_scale_style: f64,
+    pub cfg_scale_tag: f64,
     /// Blank devices and precisions take the engine's first choices (bf16 where offered).
     pub model_device: String,
     pub model_precision: String,
@@ -465,6 +509,8 @@ impl Default for GenerateRequest {
             model: MODELS[0].id.into(),
             mode: "design".into(),
             caption: String::new(),
+            voice_caption: String::new(),
+            style_caption: String::new(),
             preset_id: None,
             source_generation_id: None,
             llm: crate::backend::MioLlmParams::default(),
@@ -482,6 +528,9 @@ impl Default for GenerateRequest {
             cfg_scale_text: 3.0,
             cfg_scale_caption: 4.0,
             cfg_scale_speaker: 5.0,
+            cfg_scale_voice: 3.0,
+            cfg_scale_style: 5.0,
+            cfg_scale_tag: 5.0,
             model_device: String::new(),
             model_precision: String::new(),
             codec_device: String::new(),
@@ -513,6 +562,9 @@ pub struct Runtime {
     /// Compute capability of the engine's CUDA device, when it has one.
     #[serde(default)]
     pub cuda_capability: Option<(u32, u32)>,
+    /// True when the connected `ComfyUI` server exposes `IrodoriTTSv5Generate`.
+    #[serde(default)]
+    pub v5_supported: bool,
 }
 
 impl GenerateRequest {
@@ -523,13 +575,28 @@ impl GenerateRequest {
     /// Takes the model, speaking style and reference from a registered voice.
     pub fn voiced_by(&mut self, model: &str, caption: &str) {
         model.clone_into(&mut self.model);
-        caption.clone_into(&mut self.caption);
-        self.mode = if caption.trim().is_empty() {
-            "clone"
+        if is_v5_model(model) {
+            // In v5, a registered voice supplies reference audio so Voice caption must be empty.
+            // Preserve a per-utterance Style caption override if already specified.
+            self.voice_caption.clear();
+            if self.style_caption.trim().is_empty() && !caption.trim().is_empty() {
+                caption.clone_into(&mut self.style_caption);
+            }
+            self.mode = if self.style_caption.trim().is_empty() {
+                "clone"
+            } else {
+                "both"
+            }
+            .into();
         } else {
-            "both"
+            caption.clone_into(&mut self.caption);
+            self.mode = if caption.trim().is_empty() {
+                "clone"
+            } else {
+                "both"
+            }
+            .into();
         }
-        .into();
         self.reference_ids.clear();
     }
 
@@ -555,6 +622,62 @@ impl GenerateRequest {
         }
     }
 
+    fn validate_v5_constraints(
+        &self,
+        model: &Model,
+        runtime: &Runtime,
+        references: usize,
+    ) -> Result<(), String> {
+        if model.v5 {
+            if !runtime.v5_supported {
+                return Err(
+                    "接続先の ComfyUI は Irodori-TTS v5 に対応していません。v4 系モデルを選ぶか、ComfyUI に v5 ノードを導入してください。"
+                        .into(),
+                );
+            }
+            if references > 0 && !self.voice_caption.trim().is_empty() {
+                return Err(
+                    "Irodori-TTS v5 ではお手本の音声と声質（Voice）を同時に指定できません。演技（Style）とタグで話し方を指定してください。"
+                        .into(),
+                );
+            }
+        }
+        let max_seconds = if model.v5 { 60.0 } else { 30.0 };
+        parse_seconds_with_max(&self.seconds, max_seconds)?;
+        Ok(())
+    }
+
+    fn validate_ranges(&self, model: &Model, runtime: &Runtime) -> Result<(), String> {
+        let ranges = [
+            (
+                "生成の計算回数",
+                f64::from(self.num_steps.unwrap_or(model.steps)),
+                1.0,
+                120.0,
+            ),
+            (
+                "生成する候補数",
+                f64::from(self.num_candidates),
+                1.0,
+                f64::from(runtime.max_candidates),
+            ),
+            ("生成する長さの倍率", self.duration_scale, 0.5, 1.5),
+            ("文章への忠実さ", self.cfg_scale_text, 0.0, 10.0),
+            ("声の説明の反映度", self.cfg_scale_caption, 0.0, 10.0),
+            ("お手本の声の反映度", self.cfg_scale_speaker, 0.0, 10.0),
+            ("声質の反映度", self.cfg_scale_voice, 0.0, 10.0),
+            ("演技の反映度", self.cfg_scale_style, 0.0, 10.0),
+            ("タグの反映度", self.cfg_scale_tag, 0.0, 10.0),
+            ("Swayの調整値", self.sway_coeff, -1.0, 1.5),
+        ];
+        for (label, value, min, max) in ranges {
+            if !(min..=max).contains(&value) {
+                return Err(format!("{label}は{min}～{max}で指定してください。"));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the request before any work starts and settles the model precision;
     /// the message is shown to the user. `references` counts the audio the engine will get.
     pub fn validate(&mut self, runtime: &Runtime, references: usize) -> Result<(), String> {
@@ -578,9 +701,12 @@ impl GenerateRequest {
         }
         if self.text.chars().count() > MAX_TEXT_CHARS
             || self.caption.chars().count() > MAX_TEXT_CHARS
+            || self.voice_caption.chars().count() > MAX_TEXT_CHARS
+            || self.style_caption.chars().count() > MAX_TEXT_CHARS
         {
             return Err(format!("文章と声の説明は{MAX_TEXT_CHARS}文字までです。"));
         }
+        self.validate_v5_constraints(model, runtime, references)?;
         let raw = [
             &self.seed,
             &self.seconds,
@@ -605,30 +731,7 @@ impl GenerateRequest {
         if !(0.0..=10.0).contains(&self.silence) {
             return Err("末尾の無音は0～10秒で指定してください。".into());
         }
-        let ranges = [
-            (
-                "生成の計算回数",
-                f64::from(self.num_steps.unwrap_or(model.steps)),
-                1.0,
-                120.0,
-            ),
-            (
-                "生成する候補数",
-                f64::from(self.num_candidates),
-                1.0,
-                f64::from(runtime.max_candidates),
-            ),
-            ("生成する長さの倍率", self.duration_scale, 0.5, 1.5),
-            ("文章への忠実さ", self.cfg_scale_text, 0.0, 10.0),
-            ("声の説明の反映度", self.cfg_scale_caption, 0.0, 10.0),
-            ("お手本の声の反映度", self.cfg_scale_speaker, 0.0, 10.0),
-            ("Swayの調整値", self.sway_coeff, -1.0, 1.5),
-        ];
-        for (label, value, min, max) in ranges {
-            if !(min..=max).contains(&value) {
-                return Err(format!("{label}は{min}～{max}で指定してください。"));
-            }
-        }
+        self.validate_ranges(model, runtime)?;
         if !self.cfg_min_t.is_finite() || !self.cfg_max_t.is_finite() {
             return Err("条件反映の開始位置と終了位置は数値で指定してください。".into());
         }
@@ -699,9 +802,17 @@ impl GenerateRequest {
         uploaded_references: &[String],
         base_seed: u64,
     ) -> Result<(Value, Vec<String>), String> {
+        let is_v5 = is_v5_model(&self.model);
         let comfy_mode = self.resolve_comfy_mode(!uploaded_references.is_empty())?;
         let use_reference = matches!(comfy_mode, "text_reference" | "text_caption_reference");
-        let seconds = parse_seconds(&self.seconds)?;
+        if is_v5 && use_reference && !self.voice_caption.trim().is_empty() {
+            return Err(
+                "Irodori-TTS v5 ではお手本の音声と声質（Voice）を同時に指定できません。演技（Style）とタグで話し方を指定してください。"
+                    .into(),
+            );
+        }
+        let max_seconds = if is_v5 { 60.0 } else { 30.0 };
+        let seconds = parse_seconds_with_max(&self.seconds, max_seconds)?;
         let count = self.num_candidates.clamp(1, 32);
 
         let mut graph = Map::new();
@@ -722,10 +833,12 @@ impl GenerateRequest {
             let gen_id = format!("gen_{index}");
             let save_id = format!("save_{index}");
             let seed = base_seed.wrapping_add(u64::from(index));
-            graph.insert(
-                gen_id.clone(),
-                self.build_generate_node(comfy_mode, text_applied, seed, seconds, use_reference),
-            );
+            let gen_node = if is_v5 {
+                self.build_v5_generate_node(text_applied, seed, seconds, use_reference)
+            } else {
+                self.build_generate_node(comfy_mode, text_applied, seed, seconds, use_reference)
+            };
+            graph.insert(gen_id.clone(), gen_node);
             graph.insert(
                 save_id.clone(),
                 json!({
@@ -738,6 +851,94 @@ impl GenerateRequest {
             save_ids.push(save_id);
         }
         Ok((Value::Object(graph), save_ids))
+    }
+
+    fn build_v5_generate_node(
+        &self,
+        text_applied: &str,
+        seed: u64,
+        seconds: f64,
+        use_reference: bool,
+    ) -> Value {
+        let steps = self
+            .num_steps
+            .or_else(|| find_model(&self.model).map(|m| m.steps))
+            .unwrap_or(40);
+        let device = if self.model_device.trim().is_empty() {
+            "auto"
+        } else {
+            self.model_device.trim()
+        };
+        let precision = if device == "cpu" {
+            "fp32"
+        } else if self.model_precision.trim().is_empty() {
+            "bf16"
+        } else {
+            self.model_precision.trim()
+        };
+        let codec_device = if self.codec_device.trim().is_empty() {
+            "cpu"
+        } else {
+            self.codec_device.trim()
+        };
+        let guidance_mode = if self.cfg_guidance_mode == "alternating" {
+            "alternating"
+        } else {
+            "independent"
+        };
+
+        // Backward-compatible fallback when a legacy caller sends only `caption`:
+        // - design mode without reference maps legacy `caption` to `voice_caption`
+        // - both mode with reference maps legacy `caption` to `style_caption`
+        let voice_caption = if use_reference {
+            ""
+        } else if !self.voice_caption.trim().is_empty() {
+            self.voice_caption.trim()
+        } else if self.mode == "design" && self.style_caption.trim().is_empty() {
+            self.caption.trim()
+        } else {
+            ""
+        };
+        let style_caption = if !self.style_caption.trim().is_empty() {
+            self.style_caption.trim()
+        } else if use_reference && self.mode == "both" {
+            self.caption.trim()
+        } else {
+            ""
+        };
+
+        let mut inputs = Map::new();
+        inputs.insert(
+            "model_name".to_owned(),
+            json!(comfy_model_name(&self.model)),
+        );
+        inputs.insert("text".to_owned(), json!(text_applied));
+        inputs.insert("voice_caption".to_owned(), json!(voice_caption));
+        inputs.insert("style_caption".to_owned(), json!(style_caption));
+        inputs.insert("seed".to_owned(), json!(seed));
+        inputs.insert("steps".to_owned(), json!(steps));
+        inputs.insert("seconds".to_owned(), json!(seconds));
+        inputs.insert("duration_scale".to_owned(), json!(self.duration_scale));
+        inputs.insert("cfg_scale_text".to_owned(), json!(self.cfg_scale_text));
+        inputs.insert(
+            "cfg_scale_speaker".to_owned(),
+            json!(self.cfg_scale_speaker),
+        );
+        inputs.insert("cfg_scale_voice".to_owned(), json!(self.cfg_scale_voice));
+        inputs.insert("cfg_scale_style".to_owned(), json!(self.cfg_scale_style));
+        inputs.insert("cfg_scale_tag".to_owned(), json!(self.cfg_scale_tag));
+        inputs.insert("cfg_guidance_mode".to_owned(), json!(guidance_mode));
+        inputs.insert("device".to_owned(), json!(device));
+        inputs.insert("precision".to_owned(), json!(precision));
+        inputs.insert("codec_device".to_owned(), json!(codec_device));
+        inputs.insert("allow_download".to_owned(), json!(true));
+        if use_reference {
+            inputs.insert("reference_audio".to_owned(), json!(["ref_load", 0]));
+        }
+        json!({
+            "class_type": "IrodoriTTSv5Generate",
+            "inputs": Value::Object(inputs),
+        })
     }
 
     fn build_generate_node(
@@ -828,15 +1029,22 @@ pub fn parse_seed(raw: &str, fallback: u64) -> Result<u64, String> {
 
 /// Parses an optional fixed duration in seconds; blank means automatic (`0.0`).
 pub fn parse_seconds(raw: &str) -> Result<f64, String> {
+    parse_seconds_with_max(raw, 30.0)
+}
+
+/// Parses an optional fixed duration in seconds with a model-specific upper bound.
+pub fn parse_seconds_with_max(raw: &str, max_seconds: f64) -> Result<f64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(0.0);
     }
     let parsed = trimmed
         .parse::<f64>()
-        .map_err(|_| "秒数は0～30の数値で指定してください。".to_owned())?;
-    if !parsed.is_finite() || !(0.0..=30.0).contains(&parsed) {
-        return Err("秒数は0～30の数値で指定してください。".to_owned());
+        .map_err(|_| format!("秒数は0～{max_seconds:.0}の数値で指定してください。"))?;
+    if !parsed.is_finite() || !(0.0..=max_seconds).contains(&parsed) {
+        return Err(format!(
+            "秒数は0～{max_seconds:.0}の数値で指定してください。"
+        ));
     }
     Ok(parsed)
 }
@@ -949,6 +1157,57 @@ pub fn emoji_groups(items: &[Value]) -> Vec<Value> {
     groups
 }
 
+/// Built-in Irodori-TTS v5 tag palette groups (scoped tags + frequent inline tags).
+pub fn default_v5_tag_groups() -> Vec<Value> {
+    vec![
+        json!({
+            "title": "範囲指定（囲んで適用）",
+            "items": [
+                {"label": "ささやき", "tag": "<whisper>...</whisper>", "open": "<whisper>", "close": "</whisper>", "scoped": true, "description": "ささやき声で話す"},
+                {"label": "やさしく小声", "tag": "<soft>...</soft>", "open": "<soft>", "close": "</soft>", "scoped": true, "description": "柔らかく静かな声"},
+                {"label": "ゆっくり", "tag": "<slow>...</slow>", "open": "<slow>", "close": "</slow>", "scoped": true, "description": "ゆっくり引き伸ばして話す"},
+                {"label": "早口", "tag": "<fast>...</fast>", "open": "<fast>", "close": "</fast>", "scoped": true, "description": "テンポよく速く話す"},
+                {"label": "力強く", "tag": "<forceful>...</forceful>", "open": "<forceful>", "close": "</forceful>", "scoped": true, "description": "強く張りのある声"},
+                {"label": "強調", "tag": "<emphasis>...</emphasis>", "open": "<emphasis>", "close": "</emphasis>", "scoped": true, "description": "語句を際立たせる"},
+                {"label": "強アクセント", "tag": "<stress>...</stress>", "open": "<stress>", "close": "</stress>", "scoped": true, "description": "1語に強いアクセント"}
+            ]
+        }),
+        json!({
+            "title": "笑い",
+            "items": [
+                {"label": "くすくす笑い", "tag": "[soft breathy giggle]", "scoped": false, "description": "息混じりの小さな笑い"},
+                {"label": "含み笑い", "tag": "[soft breathy chuckle]", "scoped": false, "description": "穏やかな含み笑い"},
+                {"label": "笑い声", "tag": "[laughing]", "scoped": false, "description": "はっきりした笑い声"},
+                {"label": "笑いながら", "tag": "[laughing through speech]", "scoped": false, "description": "笑みを交えて話す"}
+            ]
+        }),
+        json!({
+            "title": "息・ため息・間",
+            "items": [
+                {"label": "ため息", "tag": "[soft breathy sigh]", "scoped": false, "description": "やわらかなため息"},
+                {"label": "息をのむ", "tag": "[sharp gasp]", "scoped": false, "description": "はっと息をのむ"},
+                {"label": "息を吸う", "tag": "[soft inhalation]", "scoped": false, "description": "セリフ前の自然な吸気"},
+                {"label": "息を吐く", "tag": "[soft exhale]", "scoped": false, "description": "静かに息を吐く"},
+                {"label": "短い間", "tag": "[brief pause]", "scoped": false, "description": "短い沈黙"},
+                {"label": "間", "tag": "[pause]", "scoped": false, "description": "自然な間"},
+                {"label": "長い間", "tag": "[long pause]", "scoped": false, "description": "長めの沈黙"}
+            ]
+        }),
+        json!({
+            "title": "演技トーン",
+            "items": [
+                {"label": "明るく元気", "tag": "[cheerful, animated]", "scoped": false, "description": "活発で明るいトーン"},
+                {"label": "優しく安心", "tag": "[gentle, reassuring]", "scoped": false, "description": "穏やかで寄り添うトーン"},
+                {"label": "落ち着き朗読", "tag": "[calm, measured narration]", "scoped": false, "description": "落ち着いたナレーション"},
+                {"label": "照れ・ためらい", "tag": "[hesitant, shy]", "scoped": false, "description": "戸惑いや照れのある話し方"},
+                {"label": "からかい", "tag": "[playful, teasing]", "scoped": false, "description": "茶目っ気のあるトーン"},
+                {"label": "緊張・低声", "tag": "[low, tense]", "scoped": false, "description": "緊迫した抑えめの声"},
+                {"label": "厳格・命令", "tag": "[stern, commanding]", "scoped": false, "description": "強い口調で言い切る"}
+            ]
+        }),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,6 +1223,7 @@ mod tests {
             .collect(),
             max_candidates: 32,
             cuda_capability: Some((8, 6)),
+            v5_supported: true,
         }
     }
 
@@ -1244,6 +1504,7 @@ mod tests {
             precisions: [("cpu".into(), vec!["fp32".into()])].into_iter().collect(),
             max_candidates: 32,
             cuda_capability: None,
+            v5_supported: false,
         };
         assert!(resolve_model_precision(int8, "cpu", "fp32", &cpu_only).is_err());
     }
@@ -1344,5 +1605,118 @@ mod tests {
         assert_eq!(titles, ["ポジティブ", "息・口などの音", "その他"]);
         assert_eq!(groups[0]["items"][0]["label"], "楽しげ");
         assert_eq!(groups[2]["items"][0]["emoji"], "🆕");
+    }
+
+    #[test]
+    fn v5_workflow_supports_independent_voice_style_tags_and_60s_limit() {
+        let mut req = request();
+        req.model = "Aratako/Irodori-TTS-v5-Small".into();
+        req.mode = "design".into();
+        req.voice_caption = "温かみのある低い大人の男性の声。".into();
+        req.style_caption = "落ち着いた丁寧な話し方。".into();
+        req.seconds = "60".into();
+        req.cfg_scale_voice = 3.5;
+        req.cfg_scale_style = 5.5;
+        req.cfg_scale_tag = 6.0;
+        req.model_device = "cuda".into();
+        req.model_precision = "bf16".into();
+
+        assert_eq!(req.validate(&runtime(), 0), Ok(()));
+        let (graph, save_ids) = req
+            .build_comfy_workflow(
+                "[soft breathy giggle]<whisper>秘密だよ。</whisper>",
+                &[],
+                99,
+            )
+            .unwrap();
+        assert_eq!(save_ids, ["save_0"]);
+        assert_eq!(graph["gen_0"]["class_type"], "IrodoriTTSv5Generate");
+        assert_eq!(
+            graph["gen_0"]["inputs"]["model_name"],
+            "Irodori-TTS-v5-Small"
+        );
+        assert_eq!(
+            graph["gen_0"]["inputs"]["voice_caption"],
+            "温かみのある低い大人の男性の声。"
+        );
+        assert_eq!(
+            graph["gen_0"]["inputs"]["style_caption"],
+            "落ち着いた丁寧な話し方。"
+        );
+        assert_eq!(graph["gen_0"]["inputs"]["seconds"], 60.0);
+        assert_eq!(graph["gen_0"]["inputs"]["cfg_scale_voice"], 3.5);
+        assert_eq!(graph["gen_0"]["inputs"]["cfg_scale_style"], 5.5);
+        assert_eq!(graph["gen_0"]["inputs"]["cfg_scale_tag"], 6.0);
+
+        // Over 60s rejected for v5
+        req.seconds = "61".into();
+        assert!(req.validate(&runtime(), 0).is_err());
+
+        // Unsupported backend rejected for v5
+        req.seconds = "10".into();
+        let mut v4_only = runtime();
+        v4_only.v5_supported = false;
+        assert!(req.validate(&v4_only, 0).is_err());
+    }
+
+    #[test]
+    fn v5_rejects_reference_with_voice_caption_and_allows_style_override() {
+        let mut req = request();
+        req.model = "Aratako/Irodori-TTS-v5-Small".into();
+        req.mode = "both".into();
+        req.voice_caption = "若い女性の声".into();
+        req.style_caption = "明るく元気に".into();
+        assert!(req.validate(&runtime(), 1).is_err());
+        assert!(
+            req.build_comfy_workflow("やあ", &["ref.wav".into()], 1)
+                .is_err()
+        );
+
+        // voiced_by clears voice_caption and preserves per-utterance style_caption override
+        let mut override_req = request();
+        override_req.voice_caption = "消えるべき声質".into();
+        override_req.style_caption = "怒った口調で".into();
+        override_req.voiced_by("Aratako/Irodori-TTS-v5-Small", "既定の穏やかな演技");
+        assert_eq!(override_req.voice_caption, "");
+        assert_eq!(override_req.style_caption, "怒った口調で");
+        assert_eq!(override_req.mode, "both");
+
+        let (graph, _) = override_req
+            .build_comfy_workflow("こら！", &["ref.wav".into()], 12)
+            .unwrap();
+        assert_eq!(graph["gen_0"]["class_type"], "IrodoriTTSv5Generate");
+        assert_eq!(graph["gen_0"]["inputs"]["voice_caption"], "");
+        assert_eq!(graph["gen_0"]["inputs"]["style_caption"], "怒った口調で");
+        assert_eq!(
+            graph["gen_0"]["inputs"]["reference_audio"],
+            json!(["ref_load", 0])
+        );
+    }
+
+    #[test]
+    fn default_v5_tag_groups_include_all_seven_scoped_tags_and_laugh_whisper() {
+        let groups = default_v5_tag_groups();
+        assert_eq!(groups.len(), 4);
+        let scoped = groups[0]["items"].as_array().unwrap();
+        let opens: Vec<_> = scoped.iter().map(|i| i["open"].as_str().unwrap()).collect();
+        assert_eq!(
+            opens,
+            [
+                "<whisper>",
+                "<soft>",
+                "<slow>",
+                "<fast>",
+                "<forceful>",
+                "<emphasis>",
+                "<stress>"
+            ]
+        );
+        assert!(
+            groups[1]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["tag"] == "[soft breathy giggle]")
+        );
     }
 }

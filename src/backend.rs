@@ -31,6 +31,8 @@ pub struct ModelInfo {
     pub label: String,
     pub engine: String,
     pub default: bool,
+    #[serde(default)]
+    pub v5: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -151,22 +153,34 @@ impl TtsBackend for IrodoriBackend {
                     label: m.label.to_owned(),
                     engine: ENGINE_IRODORI.to_owned(),
                     default: idx == 0,
+                    v5: m.v5,
                 })
                 .collect();
             let default_model = models.first().map(|m| m.id.clone());
             match self.engine.probe_runtime().await {
-                Ok(_) => EngineStatus {
-                    id: ENGINE_IRODORI.to_owned(),
-                    label: self.label().to_owned(),
-                    available: true,
-                    models,
-                    default_model,
-                    capabilities: self.capabilities(),
-                    presets: Vec::new(),
-                    builtin_presets: Vec::new(),
-                    custom_presets: Vec::new(),
-                    error: None,
-                },
+                Ok(runtime) => {
+                    let mut caps = self.capabilities();
+                    caps.insert("v5".to_owned(), runtime.v5_supported);
+                    caps.insert("voice_style_split".to_owned(), runtime.v5_supported);
+                    caps.insert("tags".to_owned(), runtime.v5_supported);
+                    let visible_models: Vec<ModelInfo> = if runtime.v5_supported {
+                        models
+                    } else {
+                        models.into_iter().filter(|m| !m.v5).collect()
+                    };
+                    EngineStatus {
+                        id: ENGINE_IRODORI.to_owned(),
+                        label: self.label().to_owned(),
+                        available: true,
+                        models: visible_models,
+                        default_model,
+                        capabilities: caps,
+                        presets: Vec::new(),
+                        builtin_presets: Vec::new(),
+                        custom_presets: Vec::new(),
+                        error: None,
+                    }
+                }
                 Err(error) => EngineStatus {
                     id: ENGINE_IRODORI.to_owned(),
                     label: self.label().to_owned(),
@@ -506,6 +520,7 @@ impl TtsBackend for MioTtsBackend {
                                 label,
                                 engine: ENGINE_MIO_TTS.to_owned(),
                                 default,
+                                v5: false,
                             })
                         })
                         .collect();

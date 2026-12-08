@@ -134,6 +134,11 @@ pub struct CreateJobInput {
     pub model: Option<String>,
     pub mode: Option<String>,
     pub caption: Option<String>,
+    pub voice_caption: Option<String>,
+    pub style_caption: Option<String>,
+    pub cfg_scale_voice: Option<f64>,
+    pub cfg_scale_style: Option<f64>,
+    pub cfg_scale_tag: Option<f64>,
     pub preset_id: Option<String>,
     pub reference_ids: Vec<i64>,
     pub source_generation_id: Option<i64>,
@@ -235,6 +240,28 @@ fn expand_targets(
     Ok(out)
 }
 
+fn merge_v5_base_params(input: &CreateJobInput) -> Value {
+    let mut base_params = input.base_params.clone().unwrap_or_else(|| json!({}));
+    if let Some(obj) = base_params.as_object_mut() {
+        if let Some(v) = &input.voice_caption {
+            obj.insert("voice_caption".to_owned(), json!(v));
+        }
+        if let Some(v) = &input.style_caption {
+            obj.insert("style_caption".to_owned(), json!(v));
+        }
+        if let Some(v) = input.cfg_scale_voice {
+            obj.insert("cfg_scale_voice".to_owned(), json!(v));
+        }
+        if let Some(v) = input.cfg_scale_style {
+            obj.insert("cfg_scale_style".to_owned(), json!(v));
+        }
+        if let Some(v) = input.cfg_scale_tag {
+            obj.insert("cfg_scale_tag".to_owned(), json!(v));
+        }
+    }
+    base_params
+}
+
 pub async fn create_job(
     State(state): State<AppState>,
     Json(input): Json<CreateJobInput>,
@@ -310,6 +337,8 @@ pub async fn create_job(
         input.llm.as_ref(),
     )?;
 
+    let base_params = merge_v5_base_params(&input);
+
     let job_id = format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let new_job = NewJob {
         id: job_id,
@@ -324,7 +353,7 @@ pub async fn create_job(
         dictionary_enabled: input.dictionary_enabled.unwrap_or(true),
         speed: input.speed.unwrap_or(1.0),
         silence: input.silence.unwrap_or(0.0),
-        base_params: input.base_params.unwrap_or_else(|| json!({})),
+        base_params,
     };
 
     let created = state.db().create_job(&new_job, &takes)?;

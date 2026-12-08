@@ -8,6 +8,7 @@
     type Voice,
   } from "../lib/api";
   import Icon from "../lib/Icon.svelte";
+  import { isV5ModelId } from "../lib/create";
   import {
     info,
     loadInfo,
@@ -41,6 +42,7 @@
       info.value?.models ??
       [],
   );
+  let isV5Selected = $derived(isV5ModelId(model));
   let mioModels = $derived(
     info.value?.engines?.find((e) => e.id === "mio-tts")?.models ?? [],
   );
@@ -338,11 +340,17 @@
 
       {#if engineTab === "irodori"}
         <label class="field">
-          <span>話し方（任意）</span>
+          <span
+            >{isV5Selected
+              ? "既定の演技（Style・任意）"
+              : "話し方（任意）"}</span
+          >
           <input
             type="text"
             bind:value={caption}
-            placeholder="例: 穏やかで明瞭な語り口"
+            placeholder={isV5Selected
+              ? "例: 落ち着いた丁寧な話し方（声質はお手本音声を使用）"
+              : "例: 穏やかで明瞭な語り口"}
           />
         </label>
       {/if}

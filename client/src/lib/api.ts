@@ -7,6 +7,7 @@ export interface ModelOption {
   meanflow?: boolean;
   quantized?: boolean;
   min_cuda_capability?: [number, number] | null;
+  v5?: boolean;
   engine?: string;
   default?: boolean;
 }
@@ -24,9 +25,29 @@ export interface EngineStatus {
   error: string | null;
 }
 
+export interface EmojiItem {
+  emoji: string;
+  label: string;
+  description: string;
+}
+
 export interface EmojiGroup {
-  category: string;
-  emojis: string[];
+  title: string;
+  items: EmojiItem[];
+}
+
+export interface V5TagItem {
+  label: string;
+  tag: string;
+  open?: string;
+  close?: string;
+  scoped: boolean;
+  description: string;
+}
+
+export interface V5TagGroup {
+  title: string;
+  items: V5TagItem[];
 }
 
 export interface Info {
@@ -37,7 +58,9 @@ export interface Info {
   precisions: Record<string, string[]>;
   cuda_capability?: [number, number] | null;
   max_candidates: number;
+  v5_supported?: boolean;
   emoji_groups: EmojiGroup[];
+  v5_tag_groups?: V5TagGroup[];
 }
 
 export type GenerateRequest = Record<string, unknown>;
@@ -196,6 +219,7 @@ export interface ScriptCardDoc {
   model?: string;
   preset_id?: string;
   caption?: string;
+  style_caption?: string;
 }
 
 export interface ScriptDoc {

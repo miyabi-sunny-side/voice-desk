@@ -946,15 +946,28 @@ async fn dictionary_editing_and_preview() {
 #[tokio::test]
 async fn info_lists_models_and_grouped_emojis_from_the_engine() {
     let info = json_body(get("/api/info").await).await;
-    assert_eq!(
-        info["models"][1]["id"],
-        "phasefield-audio/Irodori-TTS-v4.1-Anime"
+    let models = info["models"].as_array().unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == "Aratako/Irodori-TTS-v5-Small" && m["v5"] == true)
     );
-    assert_eq!(info["models"][2]["steps"], 4);
-    assert_eq!(info["models"][2]["meanflow"], true);
+    assert!(
+        models
+            .iter()
+            .any(|m| m["id"] == "phasefield-audio/Irodori-TTS-v4.1-Anime")
+    );
+    let mf = models
+        .iter()
+        .find(|m| m["id"] == "Aratako/Irodori-TTS-v4.1-Small-MF")
+        .unwrap();
+    assert_eq!(mf["steps"], 4);
+    assert_eq!(mf["meanflow"], true);
     assert_eq!(info["devices"], json!(["cuda", "cpu"]));
     assert_eq!(info["max_candidates"], 32);
+    assert_eq!(info["v5_supported"], true);
     assert_eq!(info["emoji_groups"][0]["title"], "ポジティブ");
+    assert_eq!(info["v5_tag_groups"][0]["title"], "範囲指定（囲んで適用）");
 }
 
 #[tokio::test]

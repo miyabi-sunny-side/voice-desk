@@ -444,6 +444,7 @@ async fn info(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 precisions: std::collections::BTreeMap::new(),
                 cuda_capability: None,
                 max_candidates: 32,
+                v5_supported: false,
             },
             generation::default_emoji_groups(),
         )
@@ -460,7 +461,9 @@ async fn info(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         "precisions": runtime.precisions,
         "cuda_capability": runtime.cuda_capability,
         "max_candidates": runtime.max_candidates,
+        "v5_supported": runtime.v5_supported,
         "emoji_groups": emoji_groups,
+        "v5_tag_groups": generation::default_v5_tag_groups(),
     })))
 }
 

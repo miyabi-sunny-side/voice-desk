@@ -269,6 +269,21 @@ impl Engine {
 
         let mut runtime = parse_runtime_info(&object_info, system_stats.as_ref())
             .map_err(EngineError::Unavailable)?;
+        let v5_url = format!("{}/object_info/IrodoriTTSv5Generate", self.url);
+        runtime.v5_supported = match self
+            .client
+            .get(&v5_url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<Value>()
+                .await
+                .ok()
+                .is_some_and(|v| v.get("IrodoriTTSv5Generate").is_some()),
+            _ => false,
+        };
         prefer_bf16(&mut runtime);
         Ok(runtime)
     }
@@ -924,6 +939,7 @@ pub fn parse_runtime_info(
         precisions,
         max_candidates: 32,
         cuda_capability,
+        v5_supported: false,
     })
 }
 

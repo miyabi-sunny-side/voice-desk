@@ -8,6 +8,8 @@
     type TakeTargetInput,
   } from "../lib/api";
   import Icon from "../lib/Icon.svelte";
+  import TagPalette from "../lib/TagPalette.svelte";
+  import { insertScopedTag, insertText, isV5ModelId } from "../lib/create";
   import {
     info,
     labelsState,
@@ -28,10 +30,16 @@
 
   // Generation form state
   let text = $state("");
+  let textEl = $state<HTMLTextAreaElement | null>(null);
   let voiceId = $state<string>("");
   let selectedTargets = $state<string[]>([]);
   let mode = $state("design");
   let caption = $state("");
+  let voiceCaption = $state("");
+  let styleCaption = $state("");
+  let cfgScaleVoice = $state(3.0);
+  let cfgScaleStyle = $state(5.0);
+  let cfgScaleTag = $state(5.0);
   let presetId = $state("jp_female");
   let referenceId = $state<string>("");
   let count = $state(1);
@@ -64,6 +72,28 @@
   );
   let hasIrodoriTarget = $derived(
     selectedTargets.some((k) => k.startsWith("irodori::")),
+  );
+  let selectedVoice = $derived(
+    voicesState.items.find((v) => String(v.id) === voiceId) ?? null,
+  );
+  let hasV5Target = $derived(
+    (selectedVoice
+      ? selectedVoice.engine === "irodori" && isV5ModelId(selectedVoice.model)
+      : false) ||
+      selectedTargets.some(
+        (k) =>
+          k.startsWith("irodori::") && isV5ModelId(k.slice("irodori::".length)),
+      ),
+  );
+  let hasV4Target = $derived(
+    (selectedVoice
+      ? selectedVoice.engine === "irodori" && !isV5ModelId(selectedVoice.model)
+      : false) ||
+      selectedTargets.some(
+        (k) =>
+          k.startsWith("irodori::") &&
+          !isV5ModelId(k.slice("irodori::".length)),
+      ),
   );
   let hasMioTarget = $derived(
     selectedTargets.some((k) => k.startsWith("mio-tts::")),
@@ -155,6 +185,39 @@
     }
   }
 
+  function applyInlineToken(token: string) {
+    const res = insertText(
+      text,
+      textEl?.selectionStart ?? null,
+      textEl?.selectionEnd ?? null,
+      token,
+    );
+    text = res.text;
+    requestAnimationFrame(() => {
+      if (textEl) {
+        textEl.focus();
+        textEl.setSelectionRange(res.caret, res.caret);
+      }
+    });
+  }
+
+  function applyScopedTag(open: string, close: string) {
+    const res = insertScopedTag(
+      text,
+      textEl?.selectionStart ?? null,
+      textEl?.selectionEnd ?? null,
+      open,
+      close,
+    );
+    text = res.text;
+    requestAnimationFrame(() => {
+      if (textEl) {
+        textEl.focus();
+        textEl.setSelectionRange(res.caret, res.caret);
+      }
+    });
+  }
+
   async function submitJob(event: Event) {
     event.preventDefault();
     if (!text.trim()) return;
@@ -184,6 +247,12 @@
         voice_id: voiceId ? Number(voiceId) : null,
         mode,
         caption,
+        voice_caption:
+          hasV5Target && !voiceId && mode === "design" ? voiceCaption : "",
+        style_caption: hasV5Target ? styleCaption : "",
+        cfg_scale_voice: hasV5Target ? cfgScaleVoice : undefined,
+        cfg_scale_style: hasV5Target ? cfgScaleStyle : undefined,
+        cfg_scale_tag: hasV5Target ? cfgScaleTag : undefined,
         reference_ids: referenceId ? [Number(referenceId)] : [],
         dictionary_enabled: dictionaryEnabled,
         speed,
@@ -328,11 +397,24 @@
         <label class="field">
           <span>読み上げる文章</span>
           <textarea
+            bind:this={textEl}
             rows="4"
             bind:value={text}
             required
-            placeholder="セリフを入力..."></textarea>
+            placeholder={hasV5Target
+              ? "例: [soft breathy giggle]こんにちは。<whisper>ここだけの話だよ。</whisper>"
+              : "セリフを入力..."}></textarea>
         </label>
+
+        {#if hasV5Target || hasV4Target}
+          <TagPalette
+            isV5={hasV5Target}
+            v5TagGroups={info.value?.v5_tag_groups ?? []}
+            emojiGroups={info.value?.emoji_groups ?? []}
+            onInsertInline={applyInlineToken}
+            onInsertScoped={applyScopedTag}
+          />
+        {/if}
 
         <label class="field">
           <span>話者（任意）</span>
@@ -373,9 +455,31 @@
               <option value="auto">文章だけでおまかせ</option>
             </select>
           </label>
-          {#if mode === "design" || mode === "both"}
+          {#if hasV5Target}
+            {#if mode === "design"}
+              <label class="field">
+                <span>声質（誰が話すか・Voice）</span>
+                <input
+                  type="text"
+                  bind:value={voiceCaption}
+                  placeholder="例: 温かみのある低めの大人の男性の声"
+                />
+              </label>
+            {/if}
+            {#if mode === "design" || mode === "both" || mode === "clone" || mode === "auto"}
+              <label class="field">
+                <span>演技（どう話すか・Style）</span>
+                <input
+                  type="text"
+                  bind:value={styleCaption}
+                  placeholder="例: 明るく元気な話し方。テンポはやや速め"
+                />
+              </label>
+            {/if}
+          {/if}
+          {#if hasV4Target && (mode === "design" || mode === "both")}
             <label class="field">
-              <span>話し方（キャプション）</span>
+              <span>話し方（v4 キャプション）</span>
               <input
                 type="text"
                 bind:value={caption}
@@ -383,6 +487,17 @@
               />
             </label>
           {/if}
+        {/if}
+
+        {#if voiceId && hasV5Target}
+          <label class="field">
+            <span>演技（どう話すか・Style・任意）</span>
+            <input
+              type="text"
+              bind:value={styleCaption}
+              placeholder="空欄なら話者の既定。例: 緊張感のある抑えた話し方"
+            />
+          </label>
         {/if}
 
         {#if !voiceId && hasMioTarget}
@@ -469,6 +584,38 @@
               <span>シード（任意）</span>
               <input type="text" bind:value={seed} placeholder="自動" />
             </label>
+            {#if hasV5Target}
+              <label class="field">
+                <span>声質の反映度 (Voice CFG)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="10"
+                  step="0.5"
+                  bind:value={cfgScaleVoice}
+                />
+              </label>
+              <label class="field">
+                <span>演技の反映度 (Style CFG)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="10"
+                  step="0.5"
+                  bind:value={cfgScaleStyle}
+                />
+              </label>
+              <label class="field">
+                <span>タグの反映度 (Tag CFG)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="10"
+                  step="0.5"
+                  bind:value={cfgScaleTag}
+                />
+              </label>
+            {/if}
             {#if hasMioTarget}
               <label class="field">
                 <span>Temperature</span>

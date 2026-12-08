@@ -88,6 +88,32 @@ export function insertText(
   };
 }
 
+/** Wraps the selected range with a scoped v5 tag (e.g. `<whisper>...</whisper>`).
+ *  When nothing is selected, places the caret between the opening and closing tags. */
+export function insertScopedTag(
+  text: string,
+  start: number | null,
+  end: number | null,
+  open: string,
+  close: string,
+): { text: string; caret: number } {
+  const from = Math.min(start ?? text.length, text.length);
+  const to = Math.min(Math.max(end ?? from, from), text.length);
+  const selected = text.slice(from, to);
+  const wrapped = `${open}${selected}${close}`;
+  const caret =
+    selected.length > 0 ? from + wrapped.length : from + open.length;
+  return {
+    text: text.slice(0, from) + wrapped + text.slice(to),
+    caret,
+  };
+}
+
+/** Returns true when the given model id refers to an Irodori-TTS v5 checkpoint. */
+export function isV5ModelId(modelId: string | null | undefined): boolean {
+  return Boolean(modelId && modelId.includes("Irodori-TTS-v5"));
+}
+
 export function moveItem<T>(list: T[], index: number, delta: number): T[] {
   const target = index + delta;
   if (target < 0 || target >= list.length) {

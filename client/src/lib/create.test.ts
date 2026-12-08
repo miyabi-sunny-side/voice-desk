@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   clampNumber,
   defaultRequest,
-  parseSteps,
+  insertScopedTag,
   insertText,
+  isV5ModelId,
   moveItem,
+  parseSteps,
   parseVolume,
   trimRequest,
 } from "./create";
@@ -28,6 +30,33 @@ describe("insertText", () => {
       caret: 4,
     });
     expect(insertText("abc", 9, 12, "!")).toEqual({ text: "abc!", caret: 4 });
+  });
+});
+
+describe("insertScopedTag and isV5ModelId", () => {
+  it("wraps selected text with opening and closing tags", () => {
+    expect(
+      insertScopedTag("ここだけの話だよ。", 0, 7, "<whisper>", "</whisper>"),
+    ).toEqual({
+      text: "<whisper>ここだけの話だ</whisper>よ。",
+      caret: 26,
+    });
+  });
+
+  it("places the caret inside the tag pair when no text is selected", () => {
+    expect(insertScopedTag("あいう", 1, 1, "<whisper>", "</whisper>")).toEqual({
+      text: "あ<whisper></whisper>いう",
+      caret: 10,
+    });
+  });
+
+  it("identifies Irodori-TTS v5 model identifiers", () => {
+    expect(isV5ModelId("Aratako/Irodori-TTS-v5-Small")).toBe(true);
+    expect(
+      isV5ModelId("Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only"),
+    ).toBe(true);
+    expect(isV5ModelId("Aratako/Irodori-TTS-v4.1-Small")).toBe(false);
+    expect(isV5ModelId(null)).toBe(false);
   });
 });
 

@@ -557,6 +557,7 @@ fn card_signature(
         "model": card.model,
         "preset_id": card.preset_id,
         "caption": card.caption,
+        "style_caption": card.style_caption,
         "speed": card.speed,
         "silence": card.silence,
     })
@@ -570,6 +571,15 @@ fn build_card_job(
     voices: &HashMap<i64, Voice>,
 ) -> NewJob {
     let voice = card.voice_id.and_then(|id| voices.get(&id));
+    let mut base_params = serde_json::to_value(&parsed.settings).unwrap_or_else(|_| json!({}));
+    if let Some(style) = card
+        .style_caption
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        && let Some(obj) = base_params.as_object_mut()
+    {
+        obj.insert("style_caption".to_owned(), json!(style));
+    }
     NewJob {
         id: format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
         label_id: label_id.to_owned(),
@@ -587,7 +597,7 @@ fn build_card_job(
         dictionary_enabled: parsed.dictionary_enabled,
         speed: card.speed,
         silence: card.silence,
-        base_params: serde_json::to_value(&parsed.settings).unwrap_or_else(|_| json!({})),
+        base_params,
     }
 }
 

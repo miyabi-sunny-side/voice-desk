@@ -8,6 +8,8 @@
     type ScriptSummary,
   } from "../lib/api";
   import Icon from "../lib/Icon.svelte";
+  import TagPalette from "../lib/TagPalette.svelte";
+  import { insertScopedTag, insertText, isV5ModelId } from "../lib/create";
   import {
     info,
     labelsState,
@@ -139,6 +141,25 @@
     } finally {
       saving = false;
     }
+  }
+
+  function cardIsV5(card: ScriptCardDoc): boolean {
+    if (card.model) return isV5ModelId(card.model);
+    if (card.voice_id !== null) {
+      const voice = voicesState.items.find((v) => v.id === card.voice_id);
+      if (voice) return voice.engine === "irodori" && isV5ModelId(voice.model);
+    }
+    return false;
+  }
+
+  function insertCardInline(card: ScriptCardDoc, token: string) {
+    card.text = insertText(card.text, null, null, token).text;
+    void saveActive();
+  }
+
+  function insertCardScoped(card: ScriptCardDoc, open: string, close: string) {
+    card.text = insertScopedTag(card.text, null, null, open, close).text;
+    void saveActive();
   }
 
   function addCard() {
@@ -445,6 +466,28 @@
               onblur={saveActive}
               placeholder="セリフを入力..."></textarea>
 
+            {#if cardIsV5(card)}
+              <input
+                type="text"
+                class="card-style-input"
+                aria-label={`セリフ ${idx + 1} の演技（Style）`}
+                value={card.style_caption ?? ""}
+                oninput={(e) => {
+                  card.style_caption =
+                    (e.currentTarget as HTMLInputElement).value || undefined;
+                }}
+                onblur={saveActive}
+                placeholder="演技（Style・任意）例: 優しくささやくように"
+              />
+              <TagPalette
+                isV5={true}
+                v5TagGroups={info.value?.v5_tag_groups ?? []}
+                onInsertInline={(token) => insertCardInline(card, token)}
+                onInsertScoped={(open, close) =>
+                  insertCardScoped(card, open, close)}
+              />
+            {/if}
+
             {#if st?.job && st.job.takes.length > 0}
               <div class="card-takes">
                 {#each st.job.takes as take, tIdx (take.id)}
@@ -591,6 +634,10 @@
     font-size: var(--fs-xs)
     color: var(--c-muted)
     min-width: 26px
+
+  .card-style-input
+    width: 100%
+    font-size: var(--fs-sm)
 
   .card-takes
     display: flex
