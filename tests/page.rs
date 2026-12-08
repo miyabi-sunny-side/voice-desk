@@ -51,6 +51,10 @@ const TESTS: &[Test] = &[
         "mobile 320px renders key routes with zero horizontal overflow",
         mobile_320_routes
     ),
+    test!(
+        "workbench separates model families and unchecks the last model checkbox cleanly",
+        workbench_families_and_checkboxes
+    ),
 ];
 
 struct ChildGuard(Child);
@@ -181,6 +185,109 @@ async fn mobile_320_routes(page: Arc<Page>, base: Arc<String>) {
         );
         page.shot(&format!("mobile-dark-{label}")).await;
     }
+}
+
+async fn workbench_families_and_checkboxes(page: Arc<Page>, base: Arc<String>) {
+    page.viewport(1280, 800).await;
+    page.goto(&format!("{base}/")).await;
+    page.eval("document.documentElement.dataset.theme = 'dark'; return true;")
+        .await;
+    page.until(
+        "return document.querySelectorAll('.family-bar [role=\"tab\"]').length === 3 && document.querySelectorAll('.model-picker input[type=\"checkbox\"]').length >= 2;",
+        "workbench-family-tabs-ready",
+    )
+    .await;
+
+    // 1. Verify initial tab is Irodori v5 and first checkbox is checked.
+    let initial = page
+        .eval(
+            r"
+            const v5 = document.getElementById('family-tab-irodori-v5');
+            const boxes = Array.from(document.querySelectorAll('.model-picker input[type=checkbox]'));
+            return {
+                v5Selected: v5?.getAttribute('aria-selected'),
+                checkedCount: boxes.filter((b) => b.checked).length,
+                firstChecked: boxes[0]?.checked ?? false,
+            };
+            ",
+        )
+        .await;
+    assert_eq!(
+        initial["v5Selected"].as_str(),
+        Some("true"),
+        "initial active family tab must be Irodori v5"
+    );
+    assert_eq!(
+        initial["checkedCount"].as_u64(),
+        Some(1),
+        "exactly one model checkbox must be checked initially"
+    );
+    assert_eq!(
+        initial["firstChecked"].as_bool(),
+        Some(true),
+        "first available v5 model checkbox must be checked initially"
+    );
+    page.shot("desktop-dark-v5").await;
+
+    // 2. Uncheck the ONLY selected checkbox: it must stay unchecked (no auto re-check) and disable submit.
+    page.eval(
+        r"
+        const first = document.querySelector('.model-picker input[type=checkbox]');
+        first.click();
+        return true;
+        ",
+    )
+    .await;
+    page.until(
+        "return Array.from(document.querySelectorAll('.model-picker input[type=checkbox]')).every((b) => !b.checked) && document.querySelector('button[type=submit]')?.disabled === true;",
+        "checkbox-unchecked-to-zero",
+    )
+    .await;
+    page.shot("desktop-dark-v5-unchecked").await;
+
+    // 3. Re-check the second model checkbox and verify DOM stays checked.
+    page.eval(
+        r"
+        const boxes = document.querySelectorAll('.model-picker input[type=checkbox]');
+        boxes[1].click();
+        return true;
+        ",
+    )
+    .await;
+    page.until(
+        "const boxes = document.querySelectorAll('.model-picker input[type=checkbox]'); return !boxes[0].checked && boxes[1].checked;",
+        "second-checkbox-checked",
+    )
+    .await;
+
+    // 4. Switch to Irodori v4.1 and MioTTS tabs and confirm URL query & dedicated controls.
+    page.eval("document.getElementById('family-tab-irodori-v4').click(); return true;")
+        .await;
+    page.until(
+        "return window.location.search === '?family=irodori-v4' && document.body.innerText.includes('絵文字を挿入（v4）') && !document.body.innerText.includes('声質（誰が話すか・Voice）');",
+        "switch-to-v4",
+    )
+    .await;
+    page.shot("desktop-dark-v4").await;
+
+    page.eval("document.getElementById('family-tab-mio-tts').click(); return true;")
+        .await;
+    page.until(
+        "return window.location.search === '?family=mio-tts' && document.body.innerText.includes('MioTTS プリセット') && !document.body.innerText.includes('絵文字を挿入（v4）');",
+        "switch-to-mio",
+    )
+    .await;
+    page.shot("desktop-dark-mio").await;
+
+    let overflow = page
+        .eval("return document.documentElement.scrollWidth - window.innerWidth;")
+        .await
+        .as_f64()
+        .unwrap_or(999.0);
+    assert!(
+        overflow <= 1.0,
+        "desktop horizontal overflow on mio-tts tab: {overflow}px"
+    );
 }
 
 fn chosen(args: &[String]) -> impl Fn(&str) -> bool {

@@ -12,7 +12,7 @@
     v5TagGroups?: V5TagGroup[];
     emojiGroups?: EmojiGroup[];
     onInsertInline: (token: string) => void;
-    onInsertScoped: (open: string, close: string) => void;
+    onInsertScoped?: (open: string, close: string) => void;
   } = $props();
 
   let activeTab = $state(0);
@@ -52,7 +52,7 @@
             class="chip"
             title={`${item.tag} — ${item.description}`}
             onclick={() => {
-              if (item.scoped && item.open && item.close) {
+              if (item.scoped && item.open && item.close && onInsertScoped) {
                 onInsertScoped(item.open, item.close);
               } else {
                 onInsertInline(item.tag);
