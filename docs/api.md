@@ -222,11 +222,11 @@ curl -X POST http://<host>:<port>/api/speech -H 'content-type: application/json'
 | --- | --- |
 | `GET /object_info/IrodoriTTSGenerate` | `IrodoriTTSGenerate` ノードの存在・機器・精度の選択肢を確認 |
 | `GET /system_stats` | CUDA GPU の有無と世代を確認 |
-| `POST /upload/image` | 参照音声を `type=input`・`subfolder=irodori_references/voice-desk`・`overwrite=true` でアップロード（`clean_comfyui` 有効時は完了後に無音 WAV で上書き） |
+| `POST /upload/image` | 参照音声を `type=input`・`subfolder=irodori_references/voice-desk`・`overwrite=true` でアップロード（`clean_comfyui` で履歴に残さない設定のときは完了後に無音 WAV で上書き） |
 | `POST /prompt` | 正規形 UUID v4 の `prompt_id`・`client_id` とワークフロー JSON（`IrodoriTTSLoadReferenceAudios` / `IrodoriTTSGenerate` / `PreviewAudio`）を投入 |
 | `GET /ws?clientId=<uuid>` | 利用可能な場合に完了・エラー・中断イベントを購読（非対応時は `/history/{id}` ポーリングへ自動切替） |
 | `GET /history/{prompt_id}` | 完了時の `outputs[save_i].audio[0]` または `execution_error` を取得 |
-| `POST /history` | `clean_comfyui` 有効時に `{"delete": [prompt_id]}` で履歴を削除 |
+| `POST /history` | `clean_comfyui`（ComfyUI の履歴に残さない設定）有効時に `{"delete": [prompt_id]}` で履歴を削除 |
 | `GET /queue` | 実行中・待機中の確認およびキャンセル時の `{"delete": [prompt_id]}` |
 | `GET /view` | `PreviewAudio` が `temp/` に出力した一時音声を取得 |
 | `POST /interrupt` | キャンセル時に `{"prompt_id": ...}` で実行中プロンプトを中断 |

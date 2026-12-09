@@ -40,7 +40,7 @@ engines:
 | 環境変数 | 既定 | 内容 |
 | --- | --- | --- |
 | `PORT` | `7860` | 待ち受けるポート（`config.yaml` の `port` より優先） |
-| `VOICE_DESK_CLEAN_COMFYUI` | `false` | `true` のとき生成完了・失敗・中断後に ComfyUI の履歴削除とアップロード済み参照音声の無音上書きを行う（`config.yaml` の `clean_comfyui` より優先） |
+| `VOICE_DESK_CLEAN_COMFYUI` | `false` | `true` のとき ComfyUI の履歴に残さない（生成の完了・失敗・中断後に `/history` を削除し、アップロードした参照音声を無音 WAV で上書きする。`config.yaml` の `clean_comfyui` より優先） |
 | `IRODORI_ENGINE_URL` | `http://127.0.0.1:8187` | Irodori-TTS 用 ComfyUI / `comfy-router` の URL（`engines.irodori.url` より優先） |
 | `MIO_TTS_URL` | 未設定 | MioTTS の URL（`engines.mio-tts.url` より優先） |
 | `LOG_LEVEL` | `info` | `off`・`error`・`warn`・`info`・`debug`・`trace` |

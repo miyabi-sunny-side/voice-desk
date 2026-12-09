@@ -1,8 +1,8 @@
 //! Instance-local `MioTTS` custom speaker preset storage (`<state_dir>/mio-presets/*.safetensors`).
 //!
 //! Built-in presets stay on the shared `voice-desk-miotts` backend, while custom speaker embeddings
-//! live inside each `voice-desk` instance's `--state` directory so separate instances (such as
-//! normal and R18 sets) never share custom preset names or speaker embeddings.
+//! live inside each `voice-desk` instance's `--state` directory so separate instances sharing one
+//! backend never share custom preset names or speaker embeddings.
 
 use std::{
     collections::BTreeSet,

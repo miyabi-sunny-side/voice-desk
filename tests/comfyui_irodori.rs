@@ -367,7 +367,7 @@ async fn clean_comfyui_deletes_history_and_blanks_references_on_success_error_an
         true,
     )
     .await;
-    let ref_id = h.upload_ref("secret.wav", b"SECRET-R18-VOICE-BYTES").await;
+    let ref_id = h.upload_ref("secret.wav", b"PRIVATE-VOICE-BYTES").await;
     assert_clean_comfyui_success_and_error(&h, ref_id).await;
     assert_clean_comfyui_cancellation(&h, ref_id).await;
 }
@@ -386,7 +386,7 @@ async fn assert_clean_comfyui_success_and_error(h: &Harness, ref_id: i64) {
         )
         .await;
     assert_eq!(ok_resp.status(), StatusCode::OK, "clean generation ok");
-    let deterministic = voice_desk::engine::reference_upload_name(b"SECRET-R18-VOICE-BYTES", "wav");
+    let deterministic = voice_desk::engine::reference_upload_name(b"PRIVATE-VOICE-BYTES", "wav");
     let first_upload_name = h.comfy.state().uploads()[0].name.clone();
     assert_ne!(
         first_upload_name, deterministic,

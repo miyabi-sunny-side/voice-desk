@@ -311,8 +311,8 @@ impl Engine {
     }
 
     /// Submits a workflow graph to `/prompt`, waits for completion via WebSocket / `/history/{id}`,
-    /// downloads each audio file via `/view` (converting FLAC to WAV if needed), and cleans up
-    /// `ComfyUI` traces when `clean_comfyui` is enabled.
+    /// downloads each audio file via `/view` (converting FLAC to WAV if needed), and deletes the
+    /// `ComfyUI` history entry and blanks uploaded references when `clean_comfyui` is enabled.
     pub async fn execute_workflow(
         &self,
         workflow: &Value,
